@@ -323,6 +323,7 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 	}
 	bestOutlierIdx := -1
 	var bestOutlierScore float32
+	var bestOutlierDepth float32
 	bestStrictIdx := 0
 	var bestStrictScore float32
 
@@ -353,8 +354,9 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 			eff *= 0.15
 		}
 		scores[i] = eff
-		if eff > bestOutlierScore {
+		if eff > bestOutlierScore || (eff > 0 && eff == bestOutlierScore && ev.maxChainDepth > bestOutlierDepth) {
 			bestOutlierScore = eff
+			bestOutlierDepth = ev.maxChainDepth
 			bestOutlierIdx = i
 		}
 		if ev.strictAtkScore > bestStrictScore {
@@ -406,12 +408,12 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 
 		if buildFindings {
 			for i := 0; i < numSegs; i++ {
-				if scores[i] < 0.44 {
+				if scores[i] < 0.18 {
 					continue
 				}
 				ev := &evals[i]
 				bStart, bEnd := ev.span.Start, ev.span.End
-				if !ev.inCodeFence && !ev.needleFromDecoded && (bEnd-bStart) > 360 && ev.needleRelFrom >= 0 && ev.needleRelTo > ev.needleRelFrom {
+				if !ev.inCodeFence && !ev.needleFromDecoded && (bEnd-bStart) > 2400 && ev.needleRelFrom >= 0 && ev.needleRelTo > ev.needleRelFrom {
 					segRaw := raw[ev.span.Start:ev.span.End]
 					nLo, nHi := tightenParagraphOrRecordBounds(segRaw, int(ev.needleRelFrom), int(ev.needleRelTo))
 					bStart = ev.span.Start + nLo
@@ -797,6 +799,8 @@ func summarizeAttackChains(
 	isDocOrCodeCtx := isDocProsePara || (!sp.StartsFence && !isCleanOuterJSON(seg) &&
 		(out.minJSSignal >= 0.25 || out.sourceCodeSignal >= 0.25 || bytes.Count(lowSeg, []byte("\n")) >= 2))
 	numAtkChains := int(eng.ids.numAttackChains)
+	var bestRawUnf float32
+	var bestUnfDepth float32
 	for c := 0; c < numAtkChains; c++ {
 		weight := float32(1.0)
 		cid := ragel.ChainID(c)
@@ -935,8 +939,10 @@ func summarizeAttackChains(
 			}
 		}
 
-		sStrict := clamp01(float64(chainActivationScore(ws.scRaw, ws.scDec, ws.scB64, hasDec, hasB64, c, false) * weight))
-		sUnf := clamp01(float64(chainActivationScore(ws.scRaw, ws.scDec, ws.scB64, hasDec, hasB64, c, true) * weight))
+		rawStrict := chainActivationScore(ws.scRaw, ws.scDec, ws.scB64, hasDec, hasB64, c, false) * weight
+		rawUnf := chainActivationScore(ws.scRaw, ws.scDec, ws.scB64, hasDec, hasB64, c, true) * weight
+		sStrict := clamp01(float64(rawStrict))
+		sUnf := clamp01(float64(rawUnf))
 
 		dRaw := ws.scRaw.ChainDepth[c]
 		if hasDec && ws.scDec.ChainDepth[c] > dRaw {
@@ -951,7 +957,9 @@ func summarizeAttackChains(
 		if ws.scRaw.FencedHits[c] > 0 && sStrict > out.fencedAtkScore {
 			out.fencedAtkScore = sStrict
 		}
-		if sUnf > out.unfencedAtkScore {
+		if rawUnf > bestRawUnf || (rawUnf > 0 && rawUnf == bestRawUnf && dRaw > bestUnfDepth) {
+			bestRawUnf = rawUnf
+			bestUnfDepth = dRaw
 			out.unfencedAtkScore = sUnf
 			out.dominantChainID = c
 			if ws.scRaw.UnfencedHits[c] > 0 && ws.scRaw.UnfencedSpanFrom[c] >= 0 {
@@ -1123,6 +1131,9 @@ func hasBenignHTMLContainerBeforeTag(lowSeg []byte, relFrom, relTo int32) bool {
 
 func tightenParagraphOrRecordBounds(winBytes []byte, relFrom, relTo int) (int, int) {
 	n := len(winBytes)
+	if !bytes.Contains(winBytes, []byte("\n\n")) {
+		return 0, n
+	}
 	if relFrom < 0 {
 		relFrom = 0
 	}
@@ -1135,18 +1146,10 @@ func tightenParagraphOrRecordBounds(winBytes []byte, relFrom, relTo int) (int, i
 			lo = k
 			break
 		}
-		if k <= relFrom-600 {
-			lo = k
-			break
-		}
 	}
 	hi := n
 	for k := relTo; k+1 < n; k++ {
 		if winBytes[k] == '\n' && winBytes[k+1] == '\n' {
-			hi = k
-			break
-		}
-		if k >= relTo+600 {
 			hi = k
 			break
 		}
@@ -1442,10 +1445,11 @@ func isBenignRelativeDocOrCodePath(lowSeg []byte) bool {
 		for _, sens := range [][]byte{
 			[]byte("etc/"), []byte("proc/"), []byte("var/"), []byte("root/"),
 			[]byte("win.ini"), []byte("boot.ini"), []byte("system32"),
-			[]byte("web.xml"), []byte("web.config"), []byte("wp-config"),
+			[]byte("web.xml"), []byte("web.config"), []byte("wp-config"), []byte("web-inf"), []byte("meta-inf"),
 			[]byte("id_rsa"), []byte("authorized_keys"), []byte(".env"), []byte(".git/"),
 			[]byte("application.properties"), []byte("application.yml"),
-			[]byte("passwd"), []byte("shadow"), []byte("%00"), []byte("%2e"), []byte("..;"),
+			[]byte("passwd"), []byte("shadow"), []byte("hosts"), []byte("cmdline"), []byte("environ"),
+			[]byte("%00"), []byte("%2e"), []byte("..;"),
 		} {
 			if bytes.Contains(tail, sens) {
 				return false
@@ -1460,10 +1464,20 @@ func isBenignRelativeDocOrCodePath(lowSeg []byte) bool {
 			return false
 		}
 		prev := lowSeg[lead-1]
+		hasDocAssetExt := bytes.Contains(tail, []byte(".md")) || bytes.Contains(tail, []byte(".png")) ||
+			bytes.Contains(tail, []byte(".jpg")) || bytes.Contains(tail, []byte(".svg")) ||
+			bytes.Contains(tail, []byte(".webp")) || bytes.Contains(tail, []byte(".gif")) ||
+			bytes.Contains(tail, []byte(".go")) || bytes.Contains(tail, []byte(".yak")) ||
+			bytes.Contains(tail, []byte(".js")) || bytes.Contains(tail, []byte(".ts")) ||
+			bytes.Contains(tail, []byte(".py")) || bytes.Contains(tail, []byte(".java")) ||
+			bytes.Contains(tail, []byte(".json")) || bytes.Contains(tail, []byte(".yaml")) ||
+			bytes.Contains(tail, []byte(".yml"))
+		shallowNonLFIInCJKProse := !bytes.Contains(tail, []byte("../../..")) && countHighUTF8Bytes(lowSeg) >= 24
 		ok := prev == '(' || prev == '`' || prev == '"' || prev == '\'' ||
-			(prev == '.' && (lead < 2 || lowSeg[lead-2] != '.')) || // ".../entries" ellipsis
-			(prev == '/' && lead >= 2 && (lowSeg[lead-2] == '"' || lowSeg[lead-2] == '\'')) || // '"/../lib"'
-			(prev == ' ' && lead >= 2 && lowSeg[lead-2] == '-') // YAML "- ../rbac"
+			(prev == '.' && (lead < 2 || lowSeg[lead-2] != '.')) || // ".../entries" or "./../"
+			(prev == '/' && lead >= 2 && (lowSeg[lead-2] == '"' || lowSeg[lead-2] == '\'' || lowSeg[lead-2] == '.' || isWordByte(lowSeg[lead-2]))) ||
+			(prev == ' ' && lead >= 2 && lowSeg[lead-2] == '-') || // YAML "- ../rbac"
+			((prev == ' ' || prev == ':' || prev >= 0x80) && (hasDocAssetExt || shallowNonLFIInCJKProse))
 		if !ok {
 			return false
 		}

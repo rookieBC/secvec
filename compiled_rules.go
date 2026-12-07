@@ -85,7 +85,7 @@ type payloadRulesEngine struct {
 	respSPool sync.Pool
 }
 
-// HTTP Response leak pattern IDs in respDB (replaces ad-hoc countSubstrings in http_flow.go).
+// HTTP Response leak pattern IDs in respDB (single-pass compiled response scanner for http_flow.go).
 const (
 	respPatStackSQL minirehs.PatternID = 0
 	respPatSecret   minirehs.PatternID = 1
@@ -553,8 +553,10 @@ func mustCompileRulesEngine() *payloadRulesEngine {
 
 	ids.webshellExecIn = b.Chain("webshell_exec_input", CatJSCodeStruct,
 		ragel.Step(opWebShellExec), ragel.Gap(80), ragel.Step(opWebShellIn))
+	opPHPBodySink := b.Cat(CatJSCodeStruct, safeLitGroup(b,
+		" echo ", " print(", " print ", "var_dump(", "md5(", "sha1("))
 	ids.webshellPHP = b.Chain("webshell_php_tag", CatJSCodeStruct,
-		ragel.Step(b.Lit("<?php")), ragel.Gap(120), ragel.Step(ragel.Alt(opWebShellExec, opWebShellIn)))
+		ragel.Step(b.Lit("<?php")), ragel.Gap(120), ragel.Step(ragel.Alt(opWebShellExec, opWebShellIn, opPHPBodySink)))
 	ids.webshellExecBare = b.Chain("webshell_exec_bare", CatJSCodeStruct, ragel.Step(opWebShellExec))
 
 	ids.crlfSplit = b.Chain("crlf_header_split", CatEncodeComment,

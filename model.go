@@ -828,6 +828,17 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 	}
 
 	winIdx := order[0]
+	hasDocOrCodeSupp := len(raw) >= DimPVec2x &&
+		(raw[Dim2xSuppressArticleHTML] >= 0.75 || raw[Dim2xSuppressProse] >= 0.85 ||
+			raw[Dim2xSuppressMinifiedJS] >= 0.75 || raw[Dim2xSuppressSourceCode] >= 0.75)
+	if m.Space == SpacePayload && hasDocOrCodeSupp && m.Classes[winIdx].Meta.IsAttack && atkMass < 0.55 {
+		for _, idx := range order[1:] {
+			if !m.Classes[idx].Meta.IsAttack {
+				winIdx = idx
+				break
+			}
+		}
+	}
 	winEntry := m.Classes[winIdx]
 	winSim := protoSim[winIdx]
 

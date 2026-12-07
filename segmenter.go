@@ -262,6 +262,23 @@ func splitSegmentsInto(raw []byte, maxSegBytes int, dst []SegmentSpan) ([]Segmen
 					inSingle = false
 					inDouble = false
 					inBacktick = false
+					curLen := (i + 1) - segStart
+					paraMin := target / 2
+					if paraMin > 512 {
+						paraMin = 512
+					}
+					if !inMDFence && !inHTMLPre && braceDepth == 0 && parenDepth == 0 && bracketDepth == 0 && curLen >= paraMin {
+						if i+1 < n && raw[i+1] == '\n' {
+							emit(i+2, SegKindParagraph, false)
+							i += 2
+							continue
+						}
+						if i+2 < n && raw[i+1] == '\r' && raw[i+2] == '\n' {
+							emit(i+3, SegKindParagraph, false)
+							i += 3
+							continue
+						}
+					}
 				}
 			}
 			if (i+1)-segStart >= hardMax {
@@ -363,7 +380,11 @@ func splitSegmentsInto(raw []byte, maxSegBytes int, dst []SegmentSpan) ([]Segmen
 		fenced := inMDFence || inHTMLPre
 
 		// Priority 1C: Double newline paragraph boundary (\n\n or \r\n\r\n) outside fences
-		if !fenced && b == '\n' && curLen >= target/2 {
+		paraMin := target / 2
+		if paraMin > 512 {
+			paraMin = 512
+		}
+		if !fenced && b == '\n' && curLen >= paraMin {
 			if i+1 < n && raw[i+1] == '\n' {
 				emit(i+2, SegKindParagraph, false)
 				i += 2
