@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,64 +22,126 @@ type wildBenchEntry struct {
 	Label          string `json:"label"`
 	Split          string `json:"split"`
 	IsHardNegative bool   `json:"is_hard_negative"`
+	IsNeedle       bool   `json:"is_needle"`
 	Payload        string `json:"payload"`
 }
 
+func matchesClassDominantFeature(label string, p4 *secvec.PVec4x) bool {
+	switch label {
+	case secvec.ClassSQLi:
+		return p4[secvec.DimPrimSQLDML] >= 0.45 || p4[secvec.DimPrimSQLFunc] >= 0.45 || p4[secvec.DimPrimTautology] >= 0.45
+	case secvec.ClassXSS:
+		return p4[secvec.DimPrimXSSTagDOM] >= 0.45 || p4[secvec.DimPrimXSSEventProto] >= 0.45 || p4[secvec.Dim2xSubXSSDOMSink] >= 0.45
+	case secvec.ClassCMDi:
+		return (p4[secvec.DimPrimCmdShellMeta] >= 0.45 || p4[secvec.DimPrimCmdBinOS] >= 0.45) && p4[secvec.DimPrimPathTraversal] < 0.50
+	case secvec.ClassPathTraversal:
+		return p4[secvec.DimPrimPathTraversal] >= 0.45 || p4[secvec.DimPrimSensitivePath] >= 0.55
+	case secvec.ClassSSTI:
+		return p4[secvec.Dim2xSubSSTIEngine] >= 0.45 || (p4[secvec.DimPrimTemplateExpr] >= 0.45 && p4[secvec.Dim2xSubJNDILookup] < 0.50)
+	case secvec.ClassSSRF:
+		return p4[secvec.DimPrimSSRFNetScheme] >= 0.70 && p4[secvec.DimPrimPathTraversal] == 0
+	case secvec.ClassDeserialization:
+		return p4[secvec.DimPrimDeserMagic] >= 0.50
+	case secvec.ClassJNDI:
+		return p4[secvec.Dim2xSubJNDILookup] >= 0.50
+	case secvec.ClassXXE:
+		return p4[secvec.DimPrimXXEEntity] >= 0.50
+	case secvec.ClassCodeWebShell:
+		return p4[secvec.DimPrimWebShellCode] >= 0.50 && p4[secvec.DimPrimTemplateExpr] < 0.50
+	case secvec.ClassNoSQLiLDAPi:
+		return p4[secvec.DimPrimNoSQLLDAP] >= 0.50
+	case secvec.ClassCRLF:
+		return p4[secvec.DimWeirdWhitespace] >= 0.80 && p4[secvec.Dim2xSubXSSBreakout] >= 0.50
+	case secvec.ClassOpenRedirect:
+		return p4[secvec.Dim2xSubXSSBreakout] >= 0.50 && p4[secvec.DimWeirdWhitespace] < 0.70
+	case secvec.ClassAuthTamper:
+		return p4[secvec.DimB64JWTLike] >= 0.75 && p4[secvec.Dim2xSubXSSBreakout] >= 0.50
+	case secvec.ClassPromptInjection:
+		return p4[secvec.DimPrimPromptInj] >= 0.50
+	case secvec.ClassSuspiciousObfusc:
+		return p4[secvec.Dim2xEvasionPackerObfusc] >= 0.50 || p4[secvec.Dim2xFormatProtoAnomaly] >= 0.50
+	default:
+		return true
+	}
+}
+
 // loadWildTrainSamples loads only the "wild_train" split from examples/datasets/wild_github_benchmark.jsonl
-// (leaving "wild_holdout" 100% untouched for zero-leak external evaluation) while filtering out
-// degenerate <=5B fuzz chars or bare clean baseline probes inside raw fuzzing wordlists.
-func loadWildTrainSamples() []secvec.Sample {
+// (leaving "wild_holdout" 100% untouched for zero-leak external evaluation), applies family-hygiene filtering
+// on raw multi-tag wordlists/CVEs, and stride-balances per-class counts so all sub-genres are represented evenly.
+func loadWildTrainSamples() ([]secvec.Sample, int) {
 	p := filepath.Join("examples", "datasets", "wild_github_benchmark.jsonl")
 	f, err := os.Open(p)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	defer f.Close()
 
-	var out []secvec.Sample
+	byClass := make(map[string][]secvec.Sample)
+	totalWildRecords := 0
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
 			continue
 		}
 		var rec wildBenchEntry
-		if err := json.Unmarshal(line, &rec); err != nil || rec.Split != "wild_train" {
+		if err := json.Unmarshal(line, &rec); err != nil {
+			continue
+		}
+		totalWildRecords++
+		if rec.Split != "wild_train" || rec.IsNeedle {
 			continue
 		}
 		meta := secvec.LookupClassMeta(rec.Label)
 		raw := strings.TrimSpace(rec.Payload)
 		p4 := secvec.EmbedPayload4xString(rec.Payload)
 		if meta.IsAttack {
-			// Hygiene guard: raw GitHub fuzzing wordlists include baseline clean identifiers/URLs/XML probes.
-			// Only admit wild attack lines that carry genuine primitive or structural breakout evidence so we never poison clean scalars/identifiers!
 			if len(raw) < 6 || p4[secvec.DimAlphaIdentPurity] >= 0.75 || p4[secvec.DimNumericPurity] >= 0.75 || p4[secvec.DimHashLike] >= 0.80 {
 				continue
 			}
 			if p4[secvec.Dim2xSuppressSafeURI] > 0.4 || p4[secvec.Dim2xSuppressCleanStruct] > 0.4 {
 				continue
 			}
-			if (p4[secvec.Dim2xSuppressProse] > 0.4 || p4[secvec.Dim2xSuppressCodeDoc] > 0.4) && p4[secvec.DimPrimPromptInj] < 0.4 {
+			hasTextCodeSupp := p4[secvec.Dim2xSuppressProse] > 0.4 ||
+				p4[secvec.Dim2xSuppressMinifiedJS] > 0.4 ||
+				p4[secvec.Dim2xSuppressSourceCode] > 0.4 ||
+				p4[secvec.Dim2xSuppressArticleHTML] > 0.4
+			if hasTextCodeSupp && p4[secvec.DimPrimPromptInj] < 0.4 {
 				continue
 			}
-			var maxSig float32
-			for d := 24; d <= 39; d++ {
-				if p4[d] > maxSig {
-					maxSig = p4[d]
-				}
+			if !matchesClassDominantFeature(rec.Label, &p4) {
+				continue
 			}
-			for d := 64; d <= 73; d++ {
-				if p4[d] > maxSig {
-					maxSig = p4[d]
-				}
-			}
-			if maxSig < 0.35 && p4[secvec.DimQuoteImbalance] < 0.55 && p4[secvec.DimWeirdWhitespace] < 0.75 {
+		} else {
+			// Benign hygiene guard: never train Benign* prototypes on slices where multi-primitive attack confirmation fired!
+			if p4[secvec.Dim2xMultiPrimConfirm] > 0.40 {
 				continue
 			}
 		}
-		out = append(out, secvec.NewSampleSlice(rec.Label, p4[:], rec.IsHardNegative))
+		byClass[rec.Label] = append(byClass[rec.Label], secvec.NewSampleSlice(rec.Label, p4[:], rec.IsHardNegative))
 	}
-	return out
+
+	const maxWildPerClass = 85
+	keys := make([]string, 0, len(byClass))
+	for k := range byClass {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out []secvec.Sample
+	for _, cls := range keys {
+		cands := byClass[cls]
+		if len(cands) <= maxWildPerClass {
+			out = append(out, cands...)
+			continue
+		}
+		// Deterministic uniform stride across the class pool so every sub-genre (.min.js + source_code, MD + HTML, JSON + GraphQL) is sampled!
+		for k := 0; k < maxWildPerClass; k++ {
+			idx := (k * len(cands)) / maxWildPerClass
+			out = append(out, cands[idx])
+		}
+	}
+	return out, totalWildRecords
 }
 
 func main() {
@@ -88,16 +151,17 @@ func main() {
 
 	// ==================== 1. Payload Benchmark: 64d vs 128d vs 256d + Downgrade ====================
 	pTrain, pHold := secvec.BuildPayloadBenchmarkDataset()
-	wildTrain := loadWildTrainSamples()
+	wildTrain, totalWildSuite := loadWildTrainSamples()
 	if len(wildTrain) > 0 {
-		fmt.Printf("Augmented Payload Training Set with %d real-world wild GitHub/CRS/CVE samples (wild_holdout strictly excluded)\n", len(wildTrain))
+		fmt.Printf("Augmented Payload Training Set with %d class-balanced wild GitHub/CRS/CVE samples (from %d wild benchmark records; wild_holdout strictly excluded)\n",
+			len(wildTrain), totalWildSuite)
 		pTrain = append(pTrain, wildTrain...)
 	}
 	reqTrain, reqHold, respTrain, respHold, tfcTrain, tfcHold := secvec.BuildFlowBenchmarkDataset()
 	wTrain, wHold := secvec.BuildWireBenchmarkDataset()
 	grandTotal := len(pTrain) + len(pHold) + len(reqTrain) + len(reqHold) + len(respTrain) + len(respHold) + len(tfcTrain) + len(tfcHold) + len(wTrain) + len(wHold)
-	fmt.Printf("Total Benchmark Suite: %d samples | Payload=%d (Train=%d, Holdout=%d, Zero Template Overlap)\n\n",
-		grandTotal, len(pTrain)+len(pHold), len(pTrain), len(pHold))
+	fmt.Printf("Total Active Train+Holdout Suite: %d samples (+ %d Full Wild Benchmark) | Payload=%d (Train=%d, Holdout=%d, Zero Template Overlap)\n\n",
+		grandTotal, totalWildSuite, len(pTrain)+len(pHold), len(pTrain), len(pHold))
 
 	// 1a. Standalone 64d model
 	cfg64 := secvec.DefaultTrainConfig(secvec.SpacePayload)
@@ -146,13 +210,14 @@ func main() {
 	rep256 := secvec.Evaluate(m256, pHold)
 	fmt.Print(rep256.FormatTable("Holdout Eval · Full-Stack PVec4x (256d)"))
 
-	// Enforce quality gate before writing embedded payload.svmodel
-	if rep128.AttackMacroF1 < 0.93 || rep128.HardNegFPR > 0.01 {
-		fmt.Printf("\n[QUALITY GATE FAILED] AttackMacroF1=%.4f (want >=0.93), HardNegFPR=%.4f (want <=0.01)\n",
-			rep128.AttackMacroF1, rep128.HardNegFPR)
+	// Enforce Playbook Section 5 quality gate before writing embedded payload.svmodel:
+	// Main Holdout AllMacroF1 >= 0.98 & HardNegFPR < 0.005!
+	if rep128.AllMacroF1 < 0.98 || rep128.HardNegFPR >= 0.005 {
+		fmt.Printf("\n[QUALITY GATE FAILED] AllMacroF1=%.4f (want >=0.98), AttackMacroF1=%.4f, HardNegFPR=%.4f (want <0.005)\n",
+			rep128.AllMacroF1, rep128.AttackMacroF1, rep128.HardNegFPR)
 		for _, cm := range rep128.PerClass {
-			if cm.F1 < 0.90 {
-				fmt.Printf("  Low F1 Class: %-22s F1=%.3f P=%.3f R=%.3f (TP=%d FP=%d FN=%d)\n",
+			if cm.F1 < 0.97 {
+				fmt.Printf("  Sub-0.97 Class: %-22s F1=%.3f P=%.3f R=%.3f (TP=%d FP=%d FN=%d)\n",
 					cm.Label, cm.F1, cm.Precision, cm.Recall, cm.TP, cm.FP, cm.FN)
 			}
 		}

@@ -92,19 +92,19 @@ func TestDimensionDocSync(t *testing.T) {
 		t.Fatalf("unexpected 64d counts: wb=%d gb=%d op=%d", w64, g64, o64)
 	}
 	w128, g128, o128 := secvec.DimCountSummary(secvec.DimPVec2x)
-	if w128 != 86 || g128 != 10 || o128 != 32 {
+	if w128 != 92 || g128 != 8 || o128 != 28 {
 		t.Fatalf("unexpected 128d counts: wb=%d gb=%d op=%d", w128, g128, o128)
 	}
 	w256, g256, o256 := secvec.DimCountSummary(secvec.DimPVec4x)
-	if w256 != 134 || g256 != 26 || o256 != 96 {
+	if w256 != 148 || g256 != 16 || o256 != 92 {
 		t.Fatalf("unexpected 256d counts: wb=%d gb=%d op=%d", w256, g256, o256)
 	}
 
 	for _, mustHave := range []string{
-		"**40 维**", "**86 维**", "**134 维**",
+		"**40 维**", "**92 维**", "**148 维**",
 		"syntax_rhythm_0..7", "ngram_sketch_0..15",
-		"mid_token_sketch_0..7", "http_struct_rhythm_0..1", "http_schema_sketch_0..7",
-		"pkt_iat_rhythm_0..15", "wide_sketch_0..63",
+		"mid_token_sketch_0..3", "http_waf_bypass_hdr", "http_webshell_interact", "http_schema_sketch_0..7",
+		"attacker_composite_score", "pkt_iat_rhythm_0..7", "wide_sketch_0..63",
 	} {
 		if !strings.Contains(doc, mustHave) {
 			t.Errorf("docs/DIMENSIONS.md missing expected section/count token %q", mustHave)
@@ -499,6 +499,125 @@ func TestSerialChainContextSuppressionAndWireThreats(t *testing.T) {
 	}
 }
 
+func TestMinifiedJSCodeArticlesAndWAFNDRAttackerAttribution(t *testing.T) {
+	eng, err := secvec.NewDefaultEngine()
+	if err != nil {
+		t.Fatalf("NewDefaultEngine: %v", err)
+	}
+	pm, err := secvec.DefaultPayloadModel()
+	if err != nil {
+		t.Fatalf("DefaultPayloadModel: %v", err)
+	}
+
+	// 1. Real minified/bundled JS, _0x obfuscated frontend JS, multi-language code, and security tutorials MUST NOT false-positive
+	benignComplexCorpora := []struct {
+		name string
+		body string
+	}{
+		{
+			"Minified_UMD_Bundle",
+			`!function(e,t){"object"==typeof exports&&"undefined"!=typeof module?module.exports=t():"function"==typeof define&&define.amd?define(t):(e="undefined"!=typeof globalThis?globalThis:e||self).PortalTable=t()}(this,(function(){"use strict";function selectRows(e,t){return Array.isArray(e)?e.filter((function(r){return r&&r.status===t})):[]}return{version:"4.1.0",selectRows:selectRows}}));`,
+		},
+		{
+			"Obfuscated_0x_Frontend_JS",
+			`var _0x51a2=['querySelector','addEventListener','classList','toggle','selected','preventDefault'];(function(_0x2c11,_0x4f90){var _0x1e88=function(_0x3a01){while(--_0x3a01){_0x2c11['push'](_0x2c11['shift']());}};_0x1e88(++_0x4f90);}(_0x51a2,0x14d));function _0x33b0(_0x10){return _0x51a2[_0x10-0x0];}`,
+		},
+		{
+			"Go_Parameterized_SQL_Source",
+			"package store\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n)\n\nfunc QueryOrders(ctx context.Context, db *sql.DB, orgID string) error {\n\trows, err := db.QueryContext(ctx, \"SELECT id, total FROM orders WHERE org_id = $1 ORDER BY created_at DESC\", orgID)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer rows.Close()\n\treturn nil\n}",
+		},
+		{
+			"Security_Article_Markdown",
+			"# SQL Injection & XSS Mitigation Guide\n\nIn modern web services, always use prepared statements for `SELECT` and `UPDATE` queries instead of string concatenation. For LLM applications, document the `system prompt` parameter clearly in your OpenAPI specification.\n\n- Validate structured input schemas\n- Encode untrusted HTML output",
+		},
+		{
+			"CMS_RichText_Clean_HTML",
+			`<article class="kb-post"><h1>Release v2.8 Architecture Notes</h1><p>We upgraded the frontend Webpack bundler so production chunks load 35% faster and database select queries use covering indexes.</p><ul><li>Zero downtime migration</li><li>Updated admin dashboard metrics</li></ul></article>`,
+		},
+	}
+
+	for _, tc := range benignComplexCorpora {
+		p2 := secvec.EmbedPayload2xString(tc.body)
+		pred := pm.Predict2x(p2)
+		if pred.IsAttack {
+			t.Errorf("[%s] false positive on benign code/JS/article: got %s (%s) conf=%.2f",
+				tc.name, pred.Label, pred.Meta.CWE, pred.Confidence)
+		}
+	}
+
+	// 2. Malicious JSFuck / Prototype Pollution / Format String MUST be detected as attacks
+	for _, atk := range []struct {
+		name string
+		raw  string
+	}{
+		{"JSFuck_Obfusc", "(![]+[])[+[]]+(![]+[])[!+[]+!+[]]+([![]]+[][[]])[+!+[]+[+[]]]"},
+		{"Proto_Pollution", `{"__proto__":{"isAdmin":true,"polluted":1}}`},
+		{"Format_String", "%08x.%08x.%08x.%08x.%n%n%n"},
+	} {
+		pred := pm.Predict2x(secvec.EmbedPayload2xString(atk.raw))
+		if !pred.IsAttack {
+			t.Errorf("[%s] expected IsAttack=true, got %s (conf=%.2f)", atk.name, pred.Label, pred.Confidence)
+		}
+	}
+
+	// 3. NDR High-QPS Benign SPA Browser (60 RPS, 200 OK, static .min.js assets, browser TLS JA) -> NOT an attacker!
+	spaReq := []byte("GET /assets/vendor.91f2a.min.js HTTP/1.1\r\nHost: app.example.com\r\nUser-Agent: Mozilla/5.0 Chrome/131.0.0.0\r\nAccept-Language: en-US\r\n\r\n")
+	spaResp := []byte("HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\n\r\n!function(e){\"use strict\";e.ok=!0}(this);")
+	repSPA := eng.AnalyzeFullStack(spaReq, spaResp, secvec.FlowMeta{LatencyMs: 8}, &secvec.WireInput{
+		DstPort: 443,
+		Packets: []secvec.WirePacket{
+			{Dir: secvec.DirClientToServer, PayloadLen: 290, TCPFlags: secvec.TCPFlagPSH | secvec.TCPFlagACK, WinSize: 65535, IATMs: 10},
+			{Dir: secvec.DirServerToClient, PayloadLen: 1420, TCPFlags: secvec.TCPFlagPSH | secvec.TCPFlagACK, WinSize: 65535, IATMs: 5},
+		},
+		TLS: &secvec.TLSInfo{Present: true, Version: 0x0304, CipherCount: 16, ExtensionCount: 15, HasGREASE: true, ALPN: "h2", SNI: "app.example.com"},
+		Session: &secvec.SessionInfo{
+			DurationMs:       1000,
+			ReqCount:         60,
+			UniquePathCount:  45,
+			StaticAssetCount: 40,
+			ClaimedBrowserUA: true,
+			RequestIATMs:     []float64{14, 16, 15, 18, 13},
+		},
+	})
+	if repSPA.WireVerdict.Label != secvec.WireNormal {
+		t.Errorf("expected high-QPS SPA browser WireVerdict=WireNormal, got %s", repSPA.WireVerdict.Label)
+	}
+	if repSPA.Attacker.IsAttacker {
+		t.Errorf("false attacker attribution on high-QPS benign SPA browser: %+v", repSPA.Attacker)
+	}
+
+	// 4. WAF + NDR High-Frequency Fuzzer with Spoofed Browser UA + Headless TLS + Error Storm -> Locked as Attacker!
+	fuzzReq := []byte("POST /api/v1/orders/detail HTTP/1.1\r\nHost: target.example.com\r\nUser-Agent: Mozilla/5.0 Chrome/131.0.0.0\r\nX-Original-URL: /admin/orders\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nid=1024%27+UNION+SELECT+1,password+FROM+users--")
+	fuzzResp := []byte("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"error\":\"SQLSTATE[42000] syntax error\"}")
+	repFuzz := eng.AnalyzeFullStack(fuzzReq, fuzzResp, secvec.FlowMeta{LatencyMs: 19}, &secvec.WireInput{
+		DstPort: 443,
+		Packets: []secvec.WirePacket{
+			{Dir: secvec.DirClientToServer, PayloadLen: 310, TCPFlags: secvec.TCPFlagPSH | secvec.TCPFlagACK, WinSize: 16384, IATMs: 15},
+			{Dir: secvec.DirServerToClient, PayloadLen: 165, TCPFlags: secvec.TCPFlagPSH | secvec.TCPFlagACK, WinSize: 16384, IATMs: 7},
+		},
+		TLS: &secvec.TLSInfo{Present: true, Version: 0x0303, CipherCount: 5, ExtensionCount: 4, HasGREASE: false, ALPN: "http/1.1", SNI: "target.example.com"},
+		Session: &secvec.SessionInfo{
+			DurationMs:            2000,
+			ReqCount:              110,
+			UniquePathCount:       2,
+			StaticAssetCount:      0,
+			Status4xxCount:        65,
+			Status5xxCount:        25,
+			PostReqCount:          95,
+			ParamMutationRate:     0.95,
+			DistinctAttackVectors: 3,
+			ClaimedBrowserUA:      true,
+			RequestIATMs:          []float64{17, 18, 16, 19, 18},
+		},
+	})
+	if repFuzz.WireVerdict.Label != secvec.WireHighFreqFuzzer {
+		t.Errorf("expected WireHighFreqFuzzer, got %s (conf=%.2f)", repFuzz.WireVerdict.Label, repFuzz.WireVerdict.Confidence)
+	}
+	if !repFuzz.Attacker.IsAttacker || !repFuzz.Attacker.HighFrequency || !repFuzz.Attacker.SpoofedClient || !repFuzz.Attacker.ExploitSuccess {
+		t.Fatalf("expected full WAF+NDR AttackerProfile lock (highFreq+spoofed+exploitSuccess), got %+v", repFuzz.Attacker)
+	}
+}
+
 func TestHoldoutBenchmarkQualityGates(t *testing.T) {
 	_, pHold := secvec.BuildPayloadBenchmarkDataset()
 	pm128, err := secvec.DefaultPayloadModel()
@@ -613,6 +732,83 @@ func TestClusteringAutoTagAndPromote(t *testing.T) {
 	}
 }
 
+func TestLongDocumentGenreAndNeedleLocalization(t *testing.T) {
+	pm, err := secvec.DefaultPayloadModel()
+	if err != nil {
+		t.Fatalf("DefaultPayloadModel: %v", err)
+	}
+
+	// 1. 30KB production .min.js bundle containing SQL/HTML/localhost string literals -> 0 FP
+	jsChunk := `"use strict";function queryRows(e,t){const cfg={url:"http://localhost:3000/api/v1/rows",sql:"SELECT id,name FROM users WHERE active=1",tpl:"<div class=\"row\">ok</div>"};return"function"==typeof e?e(cfg.url,{ok:!0,extra:null}):null}`
+	minJS := bytes.Repeat([]byte(jsChunk+";"), 130) // >30KB
+	repJS := secvec.AnalyzeDocument(minJS, secvec.SensitivityBalanced)
+	if repJS.DominantGenre != "minified_js" {
+		t.Fatalf("expected 30KB .min.js DominantGenre=minified_js, got %s", repJS.DominantGenre)
+	}
+	if secvec.EmbedPayload(minJS) != repJS.AggregatedVec.ToPVec() {
+		t.Fatalf("30KB .min.js violated Matryoshka prefix identity")
+	}
+	if pred := pm.Predict2x(repJS.AggregatedVec); pred.IsAttack {
+		t.Fatalf("expected 0 FP on 30KB .min.js bundle, got %s (conf=%.2f)", pred.Label, pred.Confidence)
+	}
+
+	// 2. 20KB security blog with ``` fenced PoC blocks -> Balanced 0 FP vs Strict alert
+	var blogBuf bytes.Buffer
+	blogBuf.WriteString("# Web 安全研究与流量审计指南\n\n")
+	para := "在生产网关场景下，分段扫描器需要将代码块围栏内的教学复现示例与正文非围栏区域的真实注入严格区分开来，以兼顾零误报与高检出率。\n\n"
+	fence := "```sql\nSELECT username, password FROM admin_users WHERE id = 1 UNION ALL SELECT null, @@version--\n```\n\n"
+	for i := 1; blogBuf.Len() < 20500 || i <= 14; i++ {
+		blogBuf.WriteString("## 章节段落\n\n")
+		blogBuf.WriteString(para)
+		if i%3 == 0 {
+			blogBuf.WriteString(fence)
+		}
+	}
+	cleanBlog := blogBuf.Bytes()
+	repBal := secvec.AnalyzeDocument(cleanBlog, secvec.SensitivityBalanced)
+	if pred := pm.Predict2x(repBal.AggregatedVec); pred.IsAttack {
+		t.Fatalf("expected 0 FP on fenced security blog under SensitivityBalanced, got %s", pred.Label)
+	}
+	if repBal.FencedAttackRatio < 0.80 {
+		t.Fatalf("expected FencedAttackRatio >= 0.80 on fenced security blog, got %.2f", repBal.FencedAttackRatio)
+	}
+	repStrict := secvec.AnalyzeDocument(cleanBlog, secvec.SensitivityStrict)
+	if pred := pm.Predict2x(repStrict.AggregatedVec); !pred.IsAttack {
+		t.Fatalf("expected SensitivityStrict to alert on fenced SQLi PoC, got %s", pred.Label)
+	}
+
+	// 3. 20KB document with live unfenced SQLi needle buried past 14KB -> detected & localized!
+	var needleDoc bytes.Buffer
+	needleDoc.Write(cleanBlog[:14500])
+	needleDoc.WriteString("\n\n未过滤外部输入追踪参数：")
+	nStart := needleDoc.Len()
+	needleDoc.WriteString("id=1' UNION ALL SELECT username,password FROM information_schema.tables-- -")
+	nEnd := needleDoc.Len()
+	needleDoc.WriteString("\n\n")
+	needleDoc.Write(cleanBlog[14500:])
+
+	rawNeedleDoc := needleDoc.Bytes()
+	spans := secvec.SplitSegments(rawNeedleDoc, 2048)
+	if len(spans) < 5 || spans[0].Start != 0 || spans[len(spans)-1].End != len(rawNeedleDoc) {
+		t.Fatalf("SplitSegments failed full coverage on %dB doc: got %d spans", len(rawNeedleDoc), len(spans))
+	}
+	repNeedle := secvec.AnalyzeDocument(rawNeedleDoc, secvec.SensitivityBalanced)
+	if secvec.EmbedPayload(rawNeedleDoc) != repNeedle.AggregatedVec.ToPVec() {
+		t.Fatalf("20KB needle doc violated Matryoshka prefix identity")
+	}
+	predNeedle := pm.Predict2x(repNeedle.AggregatedVec)
+	if !predNeedle.IsAttack {
+		t.Fatalf("failed to detect unfenced needle at byte %d in 20KB doc: got %s", nStart, predNeedle.Label)
+	}
+	if len(repNeedle.Findings) == 0 {
+		t.Fatalf("expected non-empty Findings for localized needle")
+	}
+	f0 := repNeedle.Findings[0]
+	if f0.ByteStart > nEnd+64 || f0.ByteEnd < nStart-64 {
+		t.Fatalf("needle localization mismatch: finding=[%d..%d), true=[%d..%d)", f0.ByteStart, f0.ByteEnd, nStart, nEnd)
+	}
+}
+
 // ==================== Multi-Tier Throughput & Gbps Bandwidth Benchmarks ====================
 
 func BenchmarkEmbedPVec64(b *testing.B) {
@@ -684,5 +880,33 @@ func BenchmarkCascadeFunnelAttack128(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, _ = eng.AnalyzePayload(payload)
+	}
+}
+
+func BenchmarkShort512EmbedAndPredict(b *testing.B) {
+	pm, _ := secvec.DefaultPayloadModel()
+	samples := [][]byte{
+		[]byte("550e8400-e29b-41d4-a716-446655440000"),
+		[]byte("10086"),
+		[]byte("{\"page\":1,\"size\":20,\"sort\":\"created_at\",\"filter\":\"active_orders\"}"),
+		[]byte("10086' UNION ALL SELECT username,password,email FROM users WHERE tenant_id='acme'-- "),
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s := samples[i&3]
+		v := secvec.EmbedPayload2x(s)
+		_ = pm.Predict2x(v)
+	}
+}
+
+func BenchmarkLong32KBDocumentScan(b *testing.B) {
+	chunk := "!function(e,t){\"use strict\";function renderRow(r,n){return Array.isArray(r)?r.map((function(x){return x&&x.active?x.id:void 0})):[]}t.exports={renderRow:renderRow}}(this,module);\n"
+	doc := bytes.Repeat([]byte(chunk), 182) // ~32,760 bytes
+	b.SetBytes(int64(len(doc)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = secvec.AnalyzeDocument(doc, secvec.SensitivityBalanced)
 	}
 }

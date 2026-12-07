@@ -147,6 +147,8 @@ func DissectHTTP(rawReq, rawResp []byte, meta FlowMeta) FlowDissection {
 		// Request Headers
 		hdrCount := 0
 		hasAcceptLang, hasSecFetch := false, false
+		hasCL, hasTE := false, false
+		wafBypassHdr := 0.0
 		uaVal := ""
 		isUpload := 0.0
 		for i := 1; i < len(lines); i++ {
@@ -203,7 +205,28 @@ func DissectHTTP(rawReq, rawResp []byte, meta FlowMeta) FlowDissection {
 					httpBlock[Dim2xHTTPHasAuth-88] = 0.8
 				}
 				extractCookies2x(val, &fd.Params, 16)
-			case "referer", "origin", "x-forwarded-for", "x-real-ip", "x-original-url", "x-rewrite-url":
+			case "content-length":
+				hasCL = true
+			case "transfer-encoding":
+				hasTE = true
+			case "referer", "origin":
+				p2 := EmbedPayload2xString(val)
+				fd.Params = append(fd.Params, ParamSlot{
+					Location: LocHeader, Name: kLower, Value: val, Vec: p2.ToPVec(), Vec2x: p2,
+				})
+			case "x-original-url", "x-rewrite-url", "x-override-url":
+				wafBypassHdr = 0.95
+				p2 := EmbedPayload2xString(val)
+				fd.Params = append(fd.Params, ParamSlot{
+					Location: LocHeader, Name: kLower, Value: val, Vec: p2.ToPVec(), Vec2x: p2,
+				})
+			case "x-forwarded-for", "x-real-ip", "x-client-ip", "x-custom-ip-authorization", "true-client-ip":
+				vl := strings.ToLower(val)
+				if strings.Contains(vl, "127.0.0.1") || strings.Contains(vl, "localhost") || strings.Contains(vl, "::1") || strings.Contains(vl, "0.0.0.0") {
+					if wafBypassHdr < 0.88 {
+						wafBypassHdr = 0.88
+					}
+				}
 				p2 := EmbedPayload2xString(val)
 				fd.Params = append(fd.Params, ParamSlot{
 					Location: LocHeader, Name: kLower, Value: val, Vec: p2.ToPVec(), Vec2x: p2,
@@ -218,6 +241,10 @@ func DissectHTTP(rawReq, rawResp []byte, meta FlowMeta) FlowDissection {
 			}
 		}
 		scoreUserAgent2x(uaVal, hasAcceptLang, hasSecFetch, hdrCount, &httpBlock)
+		if hasCL && hasTE {
+			wafBypassHdr = 1.0 // CL+TE HTTP Request Smuggling signature
+		}
+		httpBlock[Dim2xHTTPWAFBypassHdr-88] = float32(wafBypassHdr)
 
 		// Request Body
 		if len(body) > 0 {
@@ -324,30 +351,22 @@ func DissectHTTP(rawReq, rawResp []byte, meta FlowMeta) FlowDissection {
 			}
 		}
 		httpBlock[Dim2xHTTPCoupling-88] = clamp01(math.Sqrt(reqAtk * respBad))
-	}
 
-	// ==================== 3. Grey-box HTTP Structural Rhythm [118..119] ====================
-	if len(structRoles) > 1 {
-		var stTrans [36]int
-		for i := 1; i < len(structRoles); i++ {
-			a, b := structRoles[i-1]%6, structRoles[i]%6
-			stTrans[a*6+b]++
-		}
-		inv := 1.0 / float64(len(structRoles)-1)
-		for k := 0; k < Dim2xHTTPStructRhythmCount; k++ {
-			var acc float64
-			for t := 0; t < 36; t++ {
-				sign := 1.0
-				if ((k*43 + t*97) & 2) != 0 {
-					sign = -1.0
-				}
-				acc += sign * float64(stTrans[t]) * inv
+		// Encrypted WebShell (Behinder/Godzilla/AntSword) non-browser POST -> 200 compact high-entropy interaction [119]
+		lp := strings.ToLower(fd.RawPath)
+		isDynScript := strings.HasSuffix(lp, ".php") || strings.HasSuffix(lp, ".jsp") || strings.HasSuffix(lp, ".jspx") ||
+			strings.HasSuffix(lp, ".asp") || strings.HasSuffix(lp, ".aspx") || strings.HasSuffix(lp, ".ashx")
+		if fd.Method == "POST" && isDynScript && httpBlock[Dim2xHTTPBrowserUA-88] < 0.6 &&
+			httpBlock[Dim2xHTTPStatus2xx3xx-88] >= 0.9 && httpBlock[Dim2xHTTPRespIsHTML-88] == 0 {
+			if pooled88[DimB64JWTLike] >= 0.70 || pooled88[DimShannonEntropy] >= 0.68 || pooled88[DimPrimWebShellCode] >= 0.5 {
+				httpBlock[Dim2xHTTPWebShellInteract-88] = 0.92
 			}
-			httpBlock[(Dim2xHTTPStructRhythmStart-88)+k] = float32(math.Max(-1, math.Min(1, acc*1.6)))
 		}
 	}
 
-	// ==================== 4. Opaque Route/Header/Schema Sketch [120..127] ====================
+	_ = structRoles // retained for deterministic single-pass parse structure
+
+	// ==================== 3. Opaque Route/Header/Schema Sketch [120..127] ====================
 	fillTokenSketchN(sketchTokens, httpBlock[Dim2xHTTPSketchStart-88:Dim2xHTTPSketchStart-88+Dim2xHTTPSketchCount])
 
 	// Assemble whole-flow Vec2x AND stamp HTTP context + param_loc_code onto every ParamSlot.Vec2x!
@@ -831,16 +850,28 @@ func poolParamVectors2x(params []ParamSlot, hb *[40]float32) [88]float32 {
 				pAtk = pv[d]
 			}
 		}
-		if pAtk > maxAtk {
-			maxAtk = pAtk
+		var maxSupp float32
+		if pv[DimPrimPromptInj] < 0.45 {
+			for d := Dim2xSuppressProse; d <= Dim2xSuppressCleanStruct; d++ {
+				if p.Vec2x[d] > maxSupp {
+					maxSupp = p.Vec2x[d]
+				}
+			}
 		}
-		clean := pv[DimNumericPurity] > 0.8 || pv[DimAlphaIdentPurity] > 0.8 || pv[DimHashLike] > 0.85
-		if !clean && (pAtk > 0.25 || pv[DimQuoteImbalance] > 0.4 || pv[DimSymbolRichness] > 0.25) {
+		effAtk := pAtk
+		if maxSupp >= 0.60 {
+			effAtk = pAtk * (1.0 - 0.72*maxSupp)
+		}
+		if effAtk > maxAtk {
+			maxAtk = effAtk
+		}
+		clean := pv[DimNumericPurity] > 0.8 || pv[DimAlphaIdentPurity] > 0.8 || pv[DimHashLike] > 0.85 || maxSupp >= 0.65
+		if !clean && (effAtk > 0.25 || pv[DimQuoteImbalance] > 0.4 || pv[DimSymbolRichness] > 0.25) {
 			anomalous++
 		}
-		// Discount natural-prose suppressed fields when picking highest-risk request parameter
-		supp := p.Vec2x[Dim2xSuppressProse] * 0.6
-		risk := pAtk*2.0 + pv[DimQuoteImbalance]*0.5 + pv[DimBracketNesting]*0.4 + pv[DimSymbolRichness]*0.4 - supp
+		// Discount prose/minified-JS/source-code/article/clean-struct suppressed fields when picking highest-risk parameter
+		supp := maxSupp * 0.75
+		risk := effAtk*2.0 + pv[DimQuoteImbalance]*0.5 + pv[DimBracketNesting]*0.4 + pv[DimSymbolRichness]*0.4 - supp
 		if risk > bestRisk {
 			bestRisk = risk
 			bestIdx = idx
@@ -853,12 +884,28 @@ func poolParamVectors2x(params []ParamSlot, hb *[40]float32) [88]float32 {
 	var agg [88]float32
 	copy(agg[:], params[bestIdx].Vec2x[:88])
 	for _, p := range params {
+		var pSupp float32
+		if p.Vec[DimPrimPromptInj] < 0.45 {
+			for d := Dim2xSuppressProse; d <= Dim2xSuppressCleanStruct; d++ {
+				if p.Vec2x[d] > pSupp {
+					pSupp = p.Vec2x[d]
+				}
+			}
+		}
+		if pSupp >= 0.65 {
+			continue
+		}
 		for d := 16; d < 40; d++ {
 			if p.Vec2x[d] > agg[d] {
 				agg[d] = p.Vec2x[d]
 			}
 		}
 		for d := 64; d < 76; d++ {
+			if p.Vec2x[d] > agg[d] {
+				agg[d] = p.Vec2x[d]
+			}
+		}
+		for d := Dim2xMultiPrimConfirm; d <= Dim2xShortProbeRisk; d++ {
 			if p.Vec2x[d] > agg[d] {
 				agg[d] = p.Vec2x[d]
 			}
@@ -932,28 +979,17 @@ func analyzeResponseBody2x(body []byte, respCT string, hb *[40]float32, sketchTo
 	}
 	hb[Dim2xHTTPRespAmpDump-88] = clamp01(dumpScore)
 
-	// Leak 1: Stack trace / SQL error (CWE-209)
-	stackHits := countSubstrings(lower,
-		"sql syntax", "mysql_fetch", "ora-0", "postgresql query failed", "sqlite3::sqlexception", "unclosed quotation mark", "sqlstate[",
-		"traceback (most recent call last)", "exception in thread", "at java.", "at org.springframework",
-		"referenceerror:", "typeerror:", "syntaxerror:", "fatal error:", "stack trace:", "panic: runtime error")
-	hb[Dim2xHTTPLeakStackSQL-88] = clamp01(float64(stackHits) * 0.60)
-
-	// Leak 2: Secrets / .env / private keys / cloud AK (CWE-200)
-	secHits := countSubstrings(lower,
-		"-----begin rsa private key", "-----begin openssh private key", "-----begin private key",
-		"aws_secret_access_key", "aws_access_key_id", "akia", "db_password=", "database_url=",
-		"redis_password", "jwt_secret", "api_secret", "\"private_key\":")
-	hb[Dim2xHTTPLeakSecret-88] = clamp01(float64(secHits) * 0.65)
-
-	// Leak 3: Directory listing exposure (CWE-548)
-	dirHits := countSubstrings(lower, "index of /", "<title>index of", "parent directory</a>", "directory listing for /")
-	hb[Dim2xHTTPLeakDirList-88] = clamp01(float64(dirHits) * 0.70)
-
-	// Leak 4: Command execution echo (uid=0, /etc/passwd colon lines, ipconfig)
-	echoHits := countSubstrings(lower,
-		"uid=", "gid=", "groups=", "root:x:0:0:", "daemon:x:", "/bin/bash", "/sbin/nologin",
-		"windows ip configuration", "volume serial number", "directory of c:\\")
+	// Single-pass compiled minirehs C99 MVS scan for Stack/SQL, Secret, DirList, & Command Echo leaks
+	stackHits, secHits, dirHits, echoHits := scanHTTPResponseSignals(lower)
+	if stackHits > 0 {
+		hb[Dim2xHTTPLeakStackSQL-88] = clamp01(0.60 + 0.35*float64(stackHits))
+	}
+	if secHits > 0 {
+		hb[Dim2xHTTPLeakSecret-88] = clamp01(0.60 + 0.35*float64(secHits))
+	}
+	if dirHits > 0 {
+		hb[Dim2xHTTPLeakDirList-88] = clamp01(0.65 + 0.35*float64(dirHits))
+	}
 	colonLineBonus := 0.0
 	if len(lines) >= 4 {
 		colonLines := 0

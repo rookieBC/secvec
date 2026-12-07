@@ -21,8 +21,13 @@ import (
 type wildRecord struct {
 	ID             string `json:"id"`
 	Label          string `json:"label"`
+	Genre          string `json:"genre"`
 	Split          string `json:"split"`
 	IsHardNegative bool   `json:"is_hard_negative"`
+	IsNeedle       bool   `json:"is_needle"`
+	NeedleStart    int    `json:"needle_start"`
+	NeedleEnd      int    `json:"needle_end"`
+	DocBytes       int    `json:"doc_bytes"`
 	Source         string `json:"source"`
 	Payload        string `json:"payload"`
 }
@@ -75,7 +80,7 @@ func classifyMissReason(trueLabel, payload string, vec secvec.PVec2x) string {
 			maxPrim = vec[d]
 		}
 	}
-	for d := 64; d < 74; d++ {
+	for d := 64; d <= 75; d++ {
 		if vec[d] > maxPrim {
 			maxPrim = vec[d]
 		}
@@ -83,8 +88,10 @@ func classifyMissReason(trueLabel, payload string, vec secvec.PVec2x) string {
 	switch {
 	case len(p) <= 7:
 		return "极短单字符/微探针 (<=7B, 缺乏语义上下文)"
-	case vec[secvec.Dim2xSuppressProse] > 0.5 || vec[secvec.Dim2xSuppressCodeDoc] > 0.5:
-		return "自然语言/文档抑制器触发 (无代码逃逸符的散文式指令)"
+	case vec[secvec.Dim2xSuppressMinifiedJS] > 0.5 || vec[secvec.Dim2xSuppressSourceCode] > 0.5:
+		return "前端压缩混淆 JS / 工程源代码抑制器触发 (配平 AST 结构无攻击载荷)"
+	case vec[secvec.Dim2xSuppressProse] > 0.5 || vec[secvec.Dim2xSuppressArticleHTML] > 0.5:
+		return "自然语言/技术文章/富文本 HTML 抑制器触发 (无代码逃逸符的散文或文档)"
 	case vec[secvec.Dim2xSuppressSafeURI] > 0.5:
 		return "外观等同标准公网 URL/路径 (无 ../、内网 IP 或 @ 欺骗符)"
 	case vec[secvec.Dim2xSuppressCleanStruct] > 0.5:
@@ -116,11 +123,15 @@ func main() {
 	defer f.Close()
 
 	byClass := make(map[string]*classAudit)
+	benByClass := make(map[string]*classAudit)
+	benByGenre := make(map[string]*classAudit)
 	reasonCounts := make(map[string]int)
 	totalAtk, detectedAtk, exactAtk := 0, 0, 0
 	totalBen, fpBen := 0, 0
+	needleTotal, needleDetected, needleLocalized := 0, 0, 0
 
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -140,10 +151,53 @@ func main() {
 
 		if !meta.IsAttack {
 			totalBen++
+			bca, ok := benByClass[meta.Name]
+			if !ok {
+				bca = &classAudit{Label: meta.Name}
+				benByClass[meta.Name] = bca
+			}
+			bca.Total++
+			gName := rec.Genre
+			if gName == "" {
+				gName = "other"
+			}
+			bga, ok := benByGenre[gName]
+			if !ok {
+				bga = &classAudit{Label: gName}
+				benByGenre[gName] = bga
+			}
+			bga.Total++
 			if pred.IsAttack {
 				fpBen++
+				bca.Detected++
+				bga.Detected++
+				item := missedItem{
+					ID:       rec.ID,
+					Source:   rec.Source,
+					PredCls:  pred.Label,
+					PredConf: pred.Confidence,
+					Length:   len(rec.Payload),
+					Preview:  sanitizePreview(rec.Payload),
+				}
+				bca.Missed = append(bca.Missed, item)
+				bga.Missed = append(bga.Missed, item)
 			}
 			continue
+		}
+
+		if rec.IsNeedle {
+			needleTotal++
+			if pred.IsAttack {
+				needleDetected++
+			}
+			docRep := secvec.AnalyzeDocument([]byte(rec.Payload), secvec.SensitivityBalanced)
+			for _, fd := range docRep.Findings {
+				// Overlap between localized segment/window [fd.ByteStart, fd.ByteEnd) and ground-truth [NeedleStart, NeedleEnd)
+				if fd.ByteEnd >= rec.NeedleStart && fd.ByteStart <= rec.NeedleEnd {
+					needleLocalized++
+					break
+				}
+			}
 		}
 
 		ca, ok := byClass[rec.Label]
@@ -201,6 +255,54 @@ func main() {
 		totalAtk, detectedAtk, detRate, totalAtk-detectedAtk, 100.0-detRate, exactAtk, exactRate)
 	if totalBen > 0 {
 		fmt.Printf("Wild Benign    : %d | False Positives=%d (%.2f%%)\n", totalBen, fpBen, fpRate)
+		benLabels := make([]string, 0, len(benByClass))
+		for k := range benByClass {
+			benLabels = append(benLabels, k)
+		}
+		sort.Strings(benLabels)
+		fmt.Println("\n--- Per-Benign-Category False Positive Audit (Minified JS / Source Code / Articles / Structs) ---")
+		fmt.Printf("%-20s | %6s | %9s | %10s\n", "Benign Category", "Total", "FalsePos", "FPR%")
+		fmt.Println(strings.Repeat("-", 56))
+		for _, bl := range benLabels {
+			bca := benByClass[bl]
+			bFPR := float64(bca.Detected) * 100 / float64(bca.Total)
+			fmt.Printf("%-20s | %6d | %9d | %9.2f%%\n", bca.Label, bca.Total, bca.Detected, bFPR)
+			for i := 0; i < len(bca.Missed) && i < *maxShow; i++ {
+				m := bca.Missed[i]
+				fmt.Printf("    [FP] (%s | len=%d | pred=%s@%.2f) source=%s | preview=%q\n",
+					m.ID, m.Length, m.PredCls, m.PredConf, m.Source, m.Preview)
+			}
+		}
+
+		gLabels := make([]string, 0, len(benByGenre))
+		for k := range benByGenre {
+			gLabels = append(gLabels, k)
+		}
+		sort.Strings(gLabels)
+		fmt.Println("\n--- Per-Genre False Positive Audit (.min.js / Source Code / Tech Articles with Fenced PoCs) ---")
+		fmt.Printf("%-20s | %6s | %9s | %10s\n", "Benign Genre", "Total", "FalsePos", "FPR%")
+		fmt.Println(strings.Repeat("-", 56))
+		hardTriadTotal, hardTriadFP := 0, 0
+		for _, gl := range gLabels {
+			bga := benByGenre[gl]
+			gFPR := float64(bga.Detected) * 100 / float64(bga.Total)
+			fmt.Printf("%-20s | %6d | %9d | %9.2f%%\n", bga.Label, bga.Total, bga.Detected, gFPR)
+			if gl == "minified_js" || gl == "source_code" || gl == "tech_article" {
+				hardTriadTotal += bga.Total
+				hardTriadFP += bga.Detected
+			}
+		}
+		if hardTriadTotal > 0 {
+			fmt.Printf(">> Hard-Triad Combined (.min.js + source_code + tech_article): %d / %d FP (%.2f%%)\n",
+				hardTriadFP, hardTriadTotal, float64(hardTriadFP)*100/float64(hardTriadTotal))
+		}
+	}
+
+	if needleTotal > 0 {
+		fmt.Printf("\n--- Long-Doc Needle-in-a-Haystack Audit (5KB ~ 48KB Unfenced Middle/Back Injections) ---\n")
+		fmt.Printf("Needles Total=%d | Threat Detected=%d (%.2f%%) | Byte-Offset Localized=%d (%.2f%%)\n",
+			needleTotal, needleDetected, float64(needleDetected)*100/float64(needleTotal),
+			needleLocalized, float64(needleLocalized)*100/float64(needleTotal))
 	}
 
 	fmt.Println("\n--- Per-Category Detection & Miss Breakdown ---")

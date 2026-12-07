@@ -70,11 +70,9 @@ func (s *ModelStage) EvaluateSlice(rawVec []float32) (Prediction, bool) {
 		scBen = 0.90
 	}
 
-	// If input carries Tier-2 benign prose/doc/URI suppressors ([76..79]) and a 64d stage flagged an attack,
+	// If input carries Tier-2 benign prose/JS/code/article/URI/struct suppressors ([76..81]) and a 64d stage flagged an attack,
 	// DO NOT short-circuit at 64d — let the 128d context-aware stage arbitrate and suppress false positives!
-	hasTier2Suppressor := len(rawVec) >= DimPVec2x &&
-		(rawVec[Dim2xSuppressProse] > 0.5 || rawVec[Dim2xSuppressCodeDoc] > 0.5 ||
-			rawVec[Dim2xSuppressSafeURI] > 0.5 || rawVec[Dim2xSuppressCleanStruct] > 0.5)
+	hasTier2Suppressor := len(rawVec) >= DimPVec2x && hasAnyTier2Suppressor(rawVec)
 
 	if mDim == DimPVec && hasTier2Suppressor && pred.IsAttack {
 		return pred, false
@@ -86,6 +84,20 @@ func (s *ModelStage) EvaluateSlice(rawVec []float32) (Prediction, bool) {
 		return pred, true
 	}
 	return pred, false
+}
+
+// hasAnyTier2Suppressor reports whether any Tier-2 benign context suppressor ([76..81]:
+// prose, minified JS, engineering source code, article/HTML, safe URI, clean JSON/struct) is active.
+func hasAnyTier2Suppressor(v []float32) bool {
+	if len(v) < DimPVec2x {
+		return false
+	}
+	for d := Dim2xSuppressProse; d <= Dim2xSuppressCleanStruct; d++ {
+		if v[d] > 0.45 {
+			return true
+		}
+	}
+	return false
 }
 
 // FastScalarGate short-circuits strictly clean numeric scalars and standard UUIDs in < 0.1 µs.
@@ -136,72 +148,15 @@ func (c *Chain) Append(stage Stage) {
 	c.Stages = append(c.Stages, stage)
 }
 
-// RunPayload executes lazy multi-resolution embedding & cascade evaluation:
-// it computes only 64d PVec first so FastScalarGate and high-confidence 64d benign hits
-// short-circuit immediately, upgrading to 128d PVec2x only when escalated to higher stages!
+// RunPayload executes single-pass PVec2x embedding & multi-resolution cascade evaluation:
+// FastScalarGate and high-confidence 64d Stage-1 verdicts short-circuit immediately (unless Tier-2
+// benign suppressors require 128d context arbitration), without ever scanning the payload twice!
 func (c *Chain) RunPayload(raw []byte) (PVec, ChainVerdict) {
-	p1 := EmbedPayload(raw)
+	p2 := EmbedPayload2x(raw)
+	p1 := p2.ToPVec()
 	if len(c.Stages) == 0 {
 		return p1, ChainVerdict{}
 	}
-	// Fast-path check for FastScalarGate at head of chain
-	if c.Policy == PolicyCascade {
-		if _, isFast := c.Stages[0].(FastScalarGate); isFast {
-			if pred, stop := c.Stages[0].EvaluateSlice(p1[:]); stop {
-				return p1, ChainVerdict{
-					Final:  pred,
-					Stages: []StageResult{{StageName: c.Stages[0].Name(), Prediction: pred}},
-				}
-			}
-		}
-	}
-	// Check if chain contains any >64d stage; if not, stay purely in 64d
-	needs2x := false
-	for _, st := range c.Stages {
-		if ms, ok := st.(*ModelStage); ok && ms.Model != nil && ms.Model.InputDim > DimPVec {
-			needs2x = true
-			break
-		}
-	}
-	if !needs2x {
-		return p1, c.RunSlice(p1[:])
-	}
-	// Evaluate Stage 1 (64d) once: short-circuit clean benign immediately, or short-circuit
-	// unmistakable 64d attack once Tier-2 benign suppressors ([76..79]) are verified absent!
-	if c.Policy == PolicyCascade && len(c.Stages) >= 2 {
-		if ms, ok := c.Stages[1].(*ModelStage); ok && ms.Model != nil && ms.Model.InputDim == DimPVec {
-			pred1, stop1 := ms.EvaluateSlice(p1[:])
-			if stop1 && !pred1.IsAttack {
-				return p1, ChainVerdict{
-					Final:  pred1,
-					Stages: []StageResult{{StageName: ms.Name(), Prediction: pred1}},
-				}
-			}
-			p2 := EmbedPayload2x(raw)
-			hasSuppressor := p2[Dim2xSuppressProse] > 0.5 || p2[Dim2xSuppressCodeDoc] > 0.5 ||
-				p2[Dim2xSuppressSafeURI] > 0.5 || p2[Dim2xSuppressCleanStruct] > 0.5
-			if stop1 && pred1.IsAttack && !hasSuppressor {
-				return p1, ChainVerdict{
-					Final:  pred1,
-					Stages: []StageResult{{StageName: ms.Name(), Prediction: pred1}},
-				}
-			}
-			// Escalate directly to Stage 2+ without re-running Stage 0 & Stage 1
-			tailChain := Chain{Policy: c.Policy, Stages: c.Stages[2:]}
-			cv2 := tailChain.RunSlice(p2[:])
-			stages := make([]StageResult, 0, 1+len(cv2.Stages))
-			if pred1.Label != "" {
-				stages = append(stages, StageResult{StageName: ms.Name(), Prediction: pred1})
-			}
-			stages = append(stages, cv2.Stages...)
-			final := pred1
-			if cv2.Final.Label != "" && (final.Label == "" || selectCascadeWinner(cv2.Final, final)) {
-				final = cv2.Final
-			}
-			return p1, ChainVerdict{Final: final, Stages: stages}
-		}
-	}
-	p2 := EmbedPayload2x(raw)
 	return p1, c.RunSlice(p2[:])
 }
 
@@ -294,6 +249,30 @@ func selectCascadeWinner(cand, cur Prediction) bool {
 	return cand.Confidence > cur.Confidence
 }
 
+// AttackerRole categorizes the real-time WAF/NDR threat actor posture ("Who is attacking?").
+const (
+	RoleBenignClient     = "BenignClient"     // Normal browser, mobile app, or high-QPS microservice/SPA
+	RoleWAFExploitActor  = "WAFExploitActor"  // Active L7 payload / WAF header-bypass exploit actor
+	RoleHighFreqScanner  = "HighFreqScanner"  // High-QPS directory/API scanner, error storm, or param fuzzer (SQLMap/ffuf/Nuclei)
+	RoleBruteForceActor  = "BruteForceActor"  // Credential stuffing / sustained auth failure actor
+	RoleWebShellImplant  = "WebShellImplant"  // Compromised endpoint / encrypted WebShell / C2 beacon / DNS tunnel / data exfil
+	RoleStealthAIAgent   = "StealthAIAgent"   // Autonomous LLM pentest agent (think-time + response clue following)
+	RoleRawProtoIntruder = "RawProtoIntruder" // L4 binary protocol exploit / evasion fragmentation / SlowDoS
+)
+
+// AttackerProfile fuses L7 Payload, HTTP Interaction (WAF), and L4/Session/Wire (NDR) signals
+// to answer "Who is attacking right now, at what confidence, and why?" while protecting high-QPS benign traffic.
+type AttackerProfile struct {
+	IsAttacker     bool     `json:"is_attacker"`
+	Score          float32  `json:"score"`             // [0..1] calibrated WAF+NDR composite attacker score
+	Role           string   `json:"role"`              // Primary threat actor role (Role*)
+	PrimaryAttack  string   `json:"primary_attack"`    // Top CWE/Payload/Traffic/Wire threat class
+	HighFrequency  bool     `json:"high_frequency"`    // True when high-QPS fuzzing / error storm / burst scanning is active
+	SpoofedClient  bool     `json:"spoofed_client"`    // True when HTTP User-Agent claims browser while TLS JA3/session behavior is headless
+	ExploitSuccess bool     `json:"exploit_success"`   // True when response confirms command echo, secret/.env leak, SQL stack dump, or WebShell 200
+	Reasons        []string `json:"reasons,omitempty"` // White-box attribution evidence for SOC/WAF blocking
+}
+
 // ParamHit pairs an HTTP parameter slot with its Payload classification verdict.
 type ParamHit struct {
 	Location ParamLocation `json:"location"`
@@ -304,14 +283,15 @@ type ParamHit struct {
 
 // FlowAnalysisReport is the complete multi-tier serial analysis of an HTTP + optional Wire transaction.
 type FlowAnalysisReport struct {
-	Dissection      FlowDissection `json:"dissection"`
-	Vec4x           *PVec4x        `json:"vec_4x,omitempty"`           // Populated when WireInput is supplied
-	ParamHits       []ParamHit     `json:"param_hits,omitempty"`       // Parameters flagged as attack
-	TopPayload      Prediction     `json:"top_payload"`                // Highest-risk parameter or aggregated payload verdict
-	RequestVerdict  Prediction     `json:"request_verdict,omitempty"`  // RequestClass verdict (128d)
-	ResponseVerdict Prediction     `json:"response_verdict,omitempty"` // ResponseClass verdict (128d)
-	TrafficVerdict  Prediction     `json:"traffic_verdict,omitempty"`  // Bidirectional TrafficClass verdict (128d)
-	WireVerdict     Prediction     `json:"wire_verdict,omitempty"`     // L4/TLS/Session/RawProto WireClass verdict (256d)
+	Dissection      FlowDissection  `json:"dissection"`
+	Vec4x           *PVec4x         `json:"vec_4x,omitempty"`           // Populated when WireInput is supplied
+	ParamHits       []ParamHit      `json:"param_hits,omitempty"`       // Parameters flagged as attack
+	TopPayload      Prediction      `json:"top_payload"`                // Highest-risk parameter or aggregated payload verdict
+	RequestVerdict  Prediction      `json:"request_verdict,omitempty"`  // RequestClass verdict (128d)
+	ResponseVerdict Prediction      `json:"response_verdict,omitempty"` // ResponseClass verdict (128d)
+	TrafficVerdict  Prediction      `json:"traffic_verdict,omitempty"`  // Bidirectional TrafficClass verdict (128d)
+	WireVerdict     Prediction      `json:"wire_verdict,omitempty"`     // L4/TLS/Session/RawProto WireClass verdict (256d)
+	Attacker        AttackerProfile `json:"attacker"`                   // Real-time WAF + NDR attacker attribution ("Who is attacking?")
 }
 
 // Engine bundles the multi-resolution CascadeFunnel payload chain (64d -> 128d)
@@ -467,5 +447,171 @@ func (e *Engine) AnalyzeFullStack(rawReq, rawResp []byte, meta FlowMeta, wire *W
 		}
 	}
 
+	rep.Attacker = ProfileAttacker(&rep)
 	return rep
+}
+
+// ProfileAttacker synthesizes L7 Payload, HTTP WAF context, and 256d NDR session/wire features
+// into a deterministic AttackerProfile ("Who is attacking?"), ensuring high-QPS benign SPA browsers
+// and microservices are never falsely flagged as scanners.
+func ProfileAttacker(rep *FlowAnalysisReport) AttackerProfile {
+	prof := AttackerProfile{
+		Role: RoleBenignClient,
+	}
+	if rep == nil {
+		return prof
+	}
+	v2 := rep.Dissection.Vec2x
+	var maxScore float32
+	var bonus float32
+	rolePriority := 0
+	setRole := func(r string, prio int, primary string, sc float32) {
+		if sc > maxScore {
+			maxScore = sc
+		}
+		if prio > rolePriority {
+			rolePriority = prio
+			prof.Role = r
+		}
+		if primary != "" && (prof.PrimaryAttack == "" || prio >= rolePriority) {
+			prof.PrimaryAttack = primary
+		}
+	}
+
+	// 1. L7 Payload & WAF Header Evasion / WebShell Interaction
+	if rep.TopPayload.IsAttack && rep.TopPayload.Confidence >= 0.48 {
+		sc := 0.58 + 0.38*rep.TopPayload.Confidence
+		setRole(RoleWAFExploitActor, 3, rep.TopPayload.Label, sc)
+		prof.Reasons = append(prof.Reasons, "L7 attack payload detected: "+rep.TopPayload.Label)
+	}
+	if v2[Dim2xHTTPWAFBypassHdr] >= 0.45 {
+		bonus += 0.18
+		setRole(RoleWAFExploitActor, 3, TfcExploitBlocked, 0.62+0.25*v2[Dim2xHTTPWAFBypassHdr])
+		prof.Reasons = append(prof.Reasons, "WAF header bypass / smuggling anomaly (X-Original-URL / localhost XFF / CL+TE)")
+	}
+	if v2[Dim2xHTTPWebShellInteract] >= 0.55 {
+		prof.ExploitSuccess = true
+		bonus += 0.22
+		setRole(RoleWebShellImplant, 5, ClassCodeWebShell, 0.88)
+		prof.Reasons = append(prof.Reasons, "Encrypted/non-browser dynamic script POST->200 WebShell interaction")
+	}
+
+	// 2. HTTP Request / Response / Bidirectional Traffic Verdicts
+	if rep.TrafficVerdict.Label == TfcExploitSucceeded && rep.TrafficVerdict.Confidence >= 0.50 {
+		prof.ExploitSuccess = true
+		bonus += 0.20
+		primary := rep.TopPayload.Label
+		if !rep.TopPayload.IsAttack || primary == "" {
+			primary = TfcExploitSucceeded
+		}
+		setRole(RoleWAFExploitActor, 4, primary, 0.85+0.12*rep.TrafficVerdict.Confidence)
+		prof.Reasons = append(prof.Reasons, "Response confirms exploit success (command echo / secret or SQL stack leak)")
+	} else if rep.TrafficVerdict.Label == TfcExploitBlocked && rep.TrafficVerdict.Confidence >= 0.55 {
+		primary := rep.TopPayload.Label
+		if !rep.TopPayload.IsAttack || primary == "" {
+			primary = TfcExploitBlocked
+		}
+		setRole(RoleWAFExploitActor, 3, primary, 0.72+0.20*rep.TrafficVerdict.Confidence)
+		prof.Reasons = append(prof.Reasons, "Inbound exploit payload blocked by server (4xx/WAF response)")
+	}
+	if ((rep.ResponseVerdict.Label == RespCmdEcho || rep.ResponseVerdict.Label == RespSecretConfigLeak || rep.ResponseVerdict.Label == RespStackTraceLeak) && rep.ResponseVerdict.Confidence >= 0.55) ||
+		(rep.TopPayload.IsAttack && (v2[Dim2xHTTPLeakStackSQL] >= 0.55 || v2[Dim2xHTTPLeakSecret] >= 0.55 || v2[Dim2xHTTPEchoCmd] >= 0.55)) {
+		prof.ExploitSuccess = true
+		bonus += 0.15
+	}
+	if rep.RequestVerdict.Label == ReqDebugMetadata && rep.RequestVerdict.Confidence >= 0.55 {
+		setRole(RoleHighFreqScanner, 2, ReqDebugMetadata, 0.66+0.22*rep.RequestVerdict.Confidence)
+		prof.Reasons = append(prof.Reasons, "Sensitive file / debug metadata endpoint probe (.env/.git/actuator)")
+	} else if rep.TrafficVerdict.Label == TfcReconScan && rep.TrafficVerdict.Confidence >= 0.55 {
+		setRole(RoleHighFreqScanner, 2, TfcReconScan, 0.65+0.22*rep.TrafficVerdict.Confidence)
+		prof.Reasons = append(prof.Reasons, "HTTP directory/endpoint reconnaissance sweep (404/403 probe)")
+	} else if rep.TrafficVerdict.Label == TfcAIAgentProbe && rep.TrafficVerdict.Confidence >= 0.55 {
+		setRole(RoleStealthAIAgent, 3, TfcAIAgentProbe, 0.68+0.22*rep.TrafficVerdict.Confidence)
+		prof.Reasons = append(prof.Reasons, "Non-browser AI agent probing metadata/API endpoints")
+	}
+	if rep.TrafficVerdict.Label == TfcCredentialBrute && rep.TrafficVerdict.Confidence >= 0.55 {
+		setRole(RoleBruteForceActor, 3, TfcCredentialBrute, 0.72+0.20*rep.TrafficVerdict.Confidence)
+		prof.Reasons = append(prof.Reasons, "Credential brute-force / authentication failure transaction")
+	}
+
+	// 3. 256d Transport / TLS / High-Frequency Session NDR Attribution
+	if rep.Vec4x != nil {
+		v4 := rep.Vec4x
+		if v4[Dim4xSessUAJAMismatch] >= 0.50 {
+			prof.SpoofedClient = true
+			bonus += 0.12
+			prof.Reasons = append(prof.Reasons, "Claimed browser User-Agent mismatches headless/scanner TLS JA fingerprint")
+		}
+		if v4[Dim4xSessParamFuzzRate] >= 0.40 || v4[Dim4xSessErrorStorm] >= 0.35 || v4[Dim4xSessMultiVectorAtk] >= 0.35 {
+			prof.HighFrequency = true
+		}
+		if v4[Dim4xSessParamFuzzRate] >= 0.45 {
+			setRole(RoleHighFreqScanner, 4, WireHighFreqFuzzer, 0.78+0.18*v4[Dim4xSessParamFuzzRate])
+			prof.Reasons = append(prof.Reasons, "High-frequency parameter mutation fuzzing on target endpoint")
+		}
+		if v4[Dim4xSessMultiVectorAtk] >= 0.40 {
+			bonus += 0.15
+			setRole(RoleHighFreqScanner, 4, WireHighFreqFuzzer, 0.80+0.15*v4[Dim4xSessMultiVectorAtk])
+			prof.Reasons = append(prof.Reasons, "Single source probing multiple distinct CWE attack families")
+		}
+		if v4[Dim4xSessErrorStorm] >= 0.40 {
+			bonus += 0.12
+			setRole(RoleHighFreqScanner, 3, WireReconSweep, 0.74+0.20*v4[Dim4xSessErrorStorm])
+			prof.Reasons = append(prof.Reasons, "High-QPS 4xx/5xx error storm (active scanner/fuzzer, not 200-OK SPA traffic)")
+		}
+		if v4[Dim4xSessAuthFailStreak] >= 0.40 {
+			setRole(RoleBruteForceActor, 3, TfcCredentialBrute, 0.75+0.20*v4[Dim4xSessAuthFailStreak])
+			prof.Reasons = append(prof.Reasons, "Sustained session consecutive authentication failure streak")
+		}
+		if v4[Dim4xSessEgressExfil] >= 0.55 {
+			prof.ExploitSuccess = true
+			setRole(RoleWebShellImplant, 5, WireC2Beacon, 0.82+0.15*v4[Dim4xSessEgressExfil])
+			prof.Reasons = append(prof.Reasons, "Sustained high-entropy outbound data exfiltration / implant stream")
+		}
+
+		if rep.WireVerdict.IsAttack && rep.WireVerdict.Confidence >= 0.50 {
+			wc := rep.WireVerdict.Confidence
+			switch rep.WireVerdict.Label {
+			case WireHighFreqFuzzer:
+				prof.HighFrequency = true
+				setRole(RoleHighFreqScanner, 4, WireHighFreqFuzzer, 0.76+0.20*wc)
+				prof.Reasons = append(prof.Reasons, "NDR WireClass: High-frequency fuzzer / vulnerability scanner session")
+			case WireReconSweep:
+				if v4[Dim4xSessQPSLog] >= 0.25 {
+					prof.HighFrequency = true
+				}
+				setRole(RoleHighFreqScanner, 3, WireReconSweep, 0.72+0.20*wc)
+				prof.Reasons = append(prof.Reasons, "NDR WireClass: Automated horizontal endpoint reconnaissance sweep")
+			case WireC2Beacon:
+				setRole(RoleWebShellImplant, 5, WireC2Beacon, 0.82+0.16*wc)
+				prof.Reasons = append(prof.Reasons, "NDR WireClass: Periodic jittered C2 beacon / DGA or anomalous TLS heartbeat")
+			case WireDNSTunnel:
+				setRole(RoleWebShellImplant, 5, WireDNSTunnel, 0.84+0.15*wc)
+				prof.Reasons = append(prof.Reasons, "NDR WireClass: High-entropy covert DNS tunnel")
+			case WireAIAgentSession:
+				setRole(RoleStealthAIAgent, 4, WireAIAgentSession, 0.74+0.20*wc)
+				prof.Reasons = append(prof.Reasons, "NDR WireClass: Autonomous LLM/AI agent think-pause & clue-following cadence")
+			case WireRawProtoExploit, WireFragmentBypass, WireSlowDoS:
+				setRole(RoleRawProtoIntruder, 4, rep.WireVerdict.Label, 0.76+0.20*wc)
+				prof.Reasons = append(prof.Reasons, "NDR WireClass: L4 protocol/evasion threat ("+rep.WireVerdict.Label+")")
+			}
+		}
+
+		// Blend white-box Dim4xAttackerScore when other evidence agrees
+		if v4[Dim4xAttackerScore] > maxScore && (maxScore >= 0.45 || v4[Dim4xAttackerScore] >= 0.62) {
+			maxScore = 0.5*maxScore + 0.5*v4[Dim4xAttackerScore]
+		}
+	}
+
+	total := maxScore + bonus
+	if total > 0.99 {
+		total = 0.99
+	}
+	prof.Score = total
+	prof.IsAttacker = total >= 0.50
+	if !prof.IsAttacker {
+		prof.Role = RoleBenignClient
+		prof.PrimaryAttack = ""
+	}
+	return prof
 }

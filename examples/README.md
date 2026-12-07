@@ -1,6 +1,6 @@
 # `secvec` 真实数据集与实战处理教程（`examples/`）
 
-本目录收录了从 [`yaklang/hack-skills`](https://github.com/yaklang/hack-skills) 与 [`swisskyrepo/PayloadsAllTheThings`](https://github.com/swisskyrepo/PayloadsAllTheThings) 抽取并结构化标注的真实攻击载荷、高迷惑业务难负例（Hard Negatives）以及全栈 HTTP/传输层流量数据集，配套 3 个**零外部依赖、单协程串行执行**的完整可运行教程程序。
+本目录收录了从 [`yaklang/hack-skills`](https://github.com/yaklang/hack-skills)、[`swisskyrepo/PayloadsAllTheThings`](https://github.com/swisskyrepo/PayloadsAllTheThings)、`SecLists`、`OWASP CRS`、`nuclei-templates` 以及真实生产 `.min.js` 前端包、多语言工程源码、安全技术博客抽取并结构化标注的大规模数据集，配套 5 个**单协程确定性串行执行（`CGO_ENABLED=1` 链接 [`github.com/yaklang/minirehs`](https://github.com/yaklang/minirehs) SIMD/MVS 自动机引擎）**的完整可运行教程程序。
 
 ---
 
@@ -30,13 +30,13 @@
 30. Redis `6379` 端口未授权 RESP 协议写定时任务原始 TCP 字节流（`WireRawProtoExploit`）
 
 ### 1.3 [`datasets/wild_github_benchmark.jsonl`](./datasets/wild_github_benchmark.jsonl)
-从 GitHub 公共安全仓库（`danielmiessler/SecLists`、`swisskyrepo/PayloadsAllTheThings`、`coreruleset/coreruleset` OWASP CRS 回归测试、`toramanemre/log4j-rce-detect-waf-bypass`）与 `projectdiscovery/nuclei-templates` 真实历史 CVE 模板、OpenAPI 规范抽取的 **1,375 条去重野生评测集**（按 SHA-256 确定性切分为 `wild_train` 与完全隔离未参与训练的 `wild_holdout`），专门用于检验真实野生检出率并透明盘点静态单值向量的漏报物理边界。
+汇聚 GitHub 公共安全仓库（`danielmiessler/SecLists`、`swisskyrepo/PayloadsAllTheThings`、`coreruleset/coreruleset` OWASP CRS 回归集、`toramanemre/log4j-rce-detect-waf-bypass`）、`projectdiscovery/nuclei-templates` 真实历史 CVE 模板，以及真实生产 `.min.js` 前端打包产物（`256B ~ 64KB`）、Go/TS/Python/Java/C99/SQL-DDL/YAML 多语言工程源码、含代码块的安全研究 Markdown/HTML 长文、OpenAPI/GraphQL 结构化流量与 **`5KB ~ 48KB` 长文/大 JSON 中后段非围栏夹带攻击（Needle-in-a-Haystack）** 的 **11,033 条大规模评测集**（严格按源文件哈希隔离切分为 `wild_train` 与完全未参与训练的 `wild_holdout` 盲测集）。
 
 ---
 
-## 2. 四步实战教程与运行方式
+## 2. 五步实战教程与运行方式
 
-在仓库根目录直接通过 `go run` 运行：
+在仓库根目录直接通过 `CGO_ENABLED=1 go run` 运行：
 
 ### 教程 01：三层套娃向量拆解与可解释性检视
 ```bash
@@ -66,10 +66,21 @@ go run ./examples/03_http_and_wire_pipeline
 2. **多分辨率串行级联（`CascadeFunnel`）**：`FastScalarGate` 秒放干净数字/UUID → `64d` 初筛 → 命中疑似敏感词时自动级联至 `128d` 结合 `suppress_prose` 与浏览器/200 上下文消除误报 → 存在 `WireInput` 时输出 `256d WireClass` 传输层定性。
 3. **无监督流量聚类打标（`ClusterAndTag2x`）**：无需任何标签，直接将多条 `128d` 流量向量按业务与攻击形态自动聚簇并生成可读 `AutoTag`。
 
-### 教程 04：GitHub 多仓库野生 Payload 盲测与漏报根因审计
+### 教程 04：万级真实代码/文章/CVE 盲测与漏报根因审计
 ```bash
-go run ./examples/04_wild_github_audit -split=wild_holdout -show=3
+CGO_ENABLED=1 go run ./examples/04_wild_github_audit -split=wild_holdout -show=3
 ```
 **核心讲解点**：
-- 对完全未参与训练的 `wild_holdout` 外部野生测试集执行逐类威胁检出率（Threat Detection Recall）、精确家族命中率、正常样本误报率评测；
-- 自动对每一条未报出样本（False Negatives）进行白盒维度诊断归因（区分“极短单字符微探针”、“混入公共字典的无害基线探针如标准 URL/空 XML”、“纯文件名枚举”与“散文式无越狱词间接诱导”）。
+- 对完全未参与训练的 `wild_holdout` 盲测集执行逐类威胁检出率（Threat Detection Recall）、精确家族命中率、真实 `.min.js` / 多语言源码 / 含代码块安全技术文章分体裁误报率（Per-Genre FPR `< 0.5%`），以及 `5KB ~ 48KB` 长文夹带攻击召回率与异常段落字节定位准确率评测；
+- 自动对未报出样本（False Negatives）进行白盒维度诊断归因。
+
+### 教程 05：超长文档零截断分段定位 + WAF/NDR 实时高频攻击源识别
+```bash
+CGO_ENABLED=1 go run ./examples/05_long_doc_and_waf_ndr
+```
+**核心讲解点**：
+- 使用同一套 `DefaultEngine` 端到端对比验证四大核心能力：
+  1. **30KB 生产级 `.min.js` 前端打包产物**（内含 SQL 语句、HTML 模板与 `localhost` 常量）→ `DominantGenre="minified_js"`，**零误报放行**；
+  2. **20KB 含 ```` ``` ```` 漏洞复现代码块的安全技术博客** → `SensitivityBalanced` 下 `FencedAttackRatio=1.00`，**零误报放行**（对比 `SensitivityStrict` 高敏告警）；
+  3. **20KB 长文第 12 段夹带真实非围栏注入** → `AnalyzeDocument` 精确定位异常段落 `[ByteStart, ByteEnd)` 字节区间与触发规则链 `DominantChain` 并拦截；
+  4. **60 RPS 正常 SPA 浏览器并发会话 vs 60 RPS 伪造浏览器 UA 的高频参数 Fuzz 扫描器** → `FlowAnalysisReport.Attacker` 精准区分正常高并发流量与 `WireHighFreqFuzzer` 攻击源。

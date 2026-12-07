@@ -1,15 +1,22 @@
 package secvec
 
-import "encoding/base64"
+import (
+	"bytes"
+	"encoding/base64"
+)
 
-const maxScanWindow = 1024 // Bounded scan window: head 768B + tail 256B for giant blobs
+const canonicalSegmentCap = 8192 // Accommodates full segments up to hardMax (7168B+) with zero mid-body truncation
 
-// canonicalView holds bounded decoded representations and encoding telemetry
-// computed in stack buffers without heap allocations on typical inputs.
+// canonicalView holds full-segment decoded representations and encoding telemetry
+// without truncating inputs at 1024B. When hasDecoded == false, callers scan the
+// original zero-copy segment slice directly without a second minirehs pass!
 type canonicalView struct {
-	normBuf      [maxScanWindow]byte
+	normBuf      [canonicalSegmentCap]byte
+	bufA         [canonicalSegmentCap]byte
+	bufB         [canonicalSegmentCap]byte
 	normLen      int
-	b64Buf       [384]byte
+	hasDecoded   bool
+	b64Buf       [512]byte
 	b64Len       int
 	urlEncBytes  int
 	htmlEntCount int
@@ -17,6 +24,18 @@ type canonicalView struct {
 	commentHits  int
 	nullBytes    int
 	nestedLayers int
+}
+
+func (cv *canonicalView) reset() {
+	cv.normLen = 0
+	cv.hasDecoded = false
+	cv.b64Len = 0
+	cv.urlEncBytes = 0
+	cv.htmlEntCount = 0
+	cv.hexUniEsc = 0
+	cv.commentHits = 0
+	cv.nullBytes = 0
+	cv.nestedLayers = 0
 }
 
 func unhex(b byte) int {
@@ -39,36 +58,68 @@ func toLowerASCII(b byte) byte {
 	return b
 }
 
-// buildBoundedInput caps arbitrarily large inputs to maxScanWindow bytes
-// while preserving both head (768B) and tail (256B) to defeat padding bypasses.
-func buildBoundedInput(raw []byte, scratch *[maxScanWindow]byte) []byte {
-	if len(raw) <= maxScanWindow {
-		return raw
+// hasEncodingTriggers performs an O(N) zero-copy pre-check for escape/comment/null sequences.
+// Unencoded .min.js bundles, engineering code, JSONs, and prose skip 3-pass decoding completely!
+func hasEncodingTriggers(src []byte) bool {
+	n := len(src)
+	for i := 0; i < n; i++ {
+		switch src[i] {
+		case 0:
+			return true
+		case '%':
+			if i+2 < n && (unhex(src[i+1]) >= 0 && unhex(src[i+2]) >= 0 || src[i+1] == 'u' || src[i+1] == 'U') {
+				return true
+			}
+		case '\\':
+			if i+1 < n && (src[i+1] == '"' || src[i+1] == '/') {
+				return true
+			}
+			if i+3 < n && (src[i+1] == 'x' || src[i+1] == 'X' || src[i+1] == 'u' || src[i+1] == 'U') {
+				return true
+			}
+		case '&':
+			if i+3 < n && (src[i+1] == '#' || src[i+1] == 'l' || src[i+1] == 'L' || src[i+1] == 'g' || src[i+1] == 'G' ||
+				src[i+1] == 'q' || src[i+1] == 'Q' || src[i+1] == 'a' || src[i+1] == 'A') {
+				return true
+			}
+		case '$':
+			if i+4 < n && src[i+1] == '{' {
+				return true
+			}
+		case '/':
+			if i+3 < n && src[i+1] == '*' {
+				return true
+			}
+		}
 	}
-	const headN = 768
-	const tailN = maxScanWindow - headN - 1
-	copy(scratch[:headN], raw[:headN])
-	scratch[headN] = ' '
-	copy(scratch[headN+1:], raw[len(raw)-tailN:])
-	return scratch[:]
+	return false
 }
 
-// decodePass performs one pass of URL (%XX), backslash (\xXX, \u00XX), HTML entity,
-// and SQL inline comment (/**/) normalization into dst, returning bytes written and whether any decoding occurred.
+// decodePass performs one pass of URL (%XX, %u00XX, query '+'), backslash (\xXX, \u00XX), HTML entity,
+// Log4j/EL lookup (${lower:x}, ${::-x}), and inline SQL comment (/**/ / /*!50000...*/) normalization.
 func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool) {
 	n := len(src)
 	w := 0
 	changed := false
+	convertQueryPlus := pass == 0 && bytes.IndexByte(src, ' ') < 0 && hasPctHexEscape(src)
 	for i := 0; i < n && w < len(dst); {
 		b := src[i]
 		if b == 0 {
 			cv.nullBytes++
-			dst[w] = 0
+			dst[w] = ' '
 			w++
 			i++
+			changed = true
 			continue
 		}
-		// 1. Percent encoding %XX
+		if convertQueryPlus && b == '+' {
+			dst[w] = ' '
+			w++
+			i++
+			changed = true
+			continue
+		}
+		// 1. Percent encoding %XX & IIS %u00XX
 		if b == '%' && i+2 < n {
 			hi, lo := unhex(src[i+1]), unhex(src[i+2])
 			if hi >= 0 && lo >= 0 {
@@ -78,6 +129,7 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 				}
 				if dec == 0 {
 					cv.nullBytes++
+					dec = ' '
 				}
 				dst[w] = toLowerASCII(dec)
 				w++
@@ -85,7 +137,6 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 				changed = true
 				continue
 			}
-			// IIS %u00XX unicode encoding
 			if (src[i+1] == 'u' || src[i+1] == 'U') && i+5 < n {
 				h1, h2, h3, h4 := unhex(src[i+2]), unhex(src[i+3]), unhex(src[i+4]), unhex(src[i+5])
 				if h1 == 0 && h2 == 0 && h3 >= 0 && h4 >= 0 {
@@ -99,7 +150,14 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 			}
 		}
 
-		// 2. Backslash hex/unicode escape (\xXX, \u00XX)
+		// 2. JSON string quote/slash unescape (\" -> ", \/ -> /) & Backslash hex/unicode escape (\xXX, \u00XX)
+		if b == '\\' && i+1 < n && pass == 0 && (src[i+1] == '"' || src[i+1] == '/') {
+			dst[w] = src[i+1]
+			w++
+			i += 2
+			changed = true
+			continue
+		}
 		if b == '\\' && i+3 < n {
 			if src[i+1] == 'x' || src[i+1] == 'X' {
 				hi, lo := unhex(src[i+2]), unhex(src[i+3])
@@ -125,7 +183,7 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 			}
 		}
 
-		// 3. HTML entities (&lt; &gt; &quot; &apos; &amp; &#xXX; &#DD;)
+		// 3. HTML entities (&lt; &gt; &quot; &apos; &amp; &#x000003c; &#60;)
 		if b == '&' && i+3 < n {
 			if dec, adv := tryDecodeHTMLEntity(src[i:]); adv > 0 {
 				cv.htmlEntCount++
@@ -137,7 +195,7 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 			}
 		}
 
-		// 3b. Log4j / EL single-char lookup obfuscation: ${lower:x}, ${upper:x}, ${::-x}, ${env:FOO:-x}
+		// 4. Log4j / EL single-char lookup obfuscation: ${lower:x}, ${upper:x}, ${::-x}, ${env:FOO:-x}
 		if b == '$' && i+4 < n && src[i+1] == '{' {
 			if ch, adv := tryUnrollLookupChar(src[i:]); adv > 0 {
 				cv.hexUniEsc++
@@ -149,10 +207,9 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 			}
 		}
 
-		// 4. SQL / C inline comment /**/ or /*!50000 ... */
+		// 5. SQL inline comment /**/ or versioned MySQL comment /*!50000union*/ (exclude JS /*! license banners!)
 		if b == '/' && i+3 < n && src[i+1] == '*' {
-			if i+2 < n && src[i+2] == '!' {
-				// MySQL versioned comment /*!50000union*/ -> keep inner payload!
+			if src[i+2] == '!' && src[i+3] != '\n' && src[i+3] != '\r' && src[i+3] != ' ' && src[i+3] != '*' {
 				cv.commentHits += 2
 				j := i + 3
 				for j < n && src[j] >= '0' && src[j] <= '9' {
@@ -164,19 +221,24 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 				changed = true
 				continue
 			}
-			// Regular /* ... */ -> collapse to single space (up to 48 chars lookahead)
+			// Collapse bounded inline SQL bypass comments (<= 48B without newlines, e.g. UNION/**/SELECT)
 			end := -1
-			limit := i + 64
+			limit := i + 50
 			if limit > n {
 				limit = n
 			}
+			hasNL := false
 			for j := i + 2; j+1 < limit; j++ {
+				if src[j] == '\n' {
+					hasNL = true
+					break
+				}
 				if src[j] == '*' && src[j+1] == '/' {
 					end = j + 2
 					break
 				}
 			}
-			if end > 0 {
+			if end > 0 && !hasNL {
 				cv.commentHits++
 				dst[w] = ' '
 				w++
@@ -185,8 +247,7 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 				continue
 			}
 		}
-		if b == '*' && i+1 < n && src[i+1] == '/' {
-			cv.commentHits++
+		if b == '*' && i+1 < n && src[i+1] == '/' && cv.commentHits > 0 {
 			dst[w] = ' '
 			w++
 			i += 2
@@ -201,18 +262,29 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 	return w, changed
 }
 
+func hasPctHexEscape(src []byte) bool {
+	for i := 0; i+2 < len(src); i++ {
+		if src[i] == '%' && unhex(src[i+1]) >= 0 && unhex(src[i+2]) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func tryDecodeHTMLEntity(s []byte) (byte, int) {
-	// Numeric &#x...; or &#...;
 	if len(s) >= 4 && s[1] == '#' {
 		if s[2] == 'x' || s[2] == 'X' {
 			val := 0
 			j := 3
-			for j < len(s) && j < 9 && s[j] != ';' {
+			// Support leading zero padding like &#x000003C; (up to 12 hex digits)
+			for j < len(s) && j < 15 && s[j] != ';' {
 				h := unhex(s[j])
 				if h < 0 {
 					return 0, 0
 				}
-				val = (val << 4) | h
+				if val < 0x10000 {
+					val = (val << 4) | h
+				}
 				j++
 			}
 			if j > 3 && j < len(s) && s[j] == ';' && val > 0 && val < 128 {
@@ -222,11 +294,13 @@ func tryDecodeHTMLEntity(s []byte) (byte, int) {
 		}
 		val := 0
 		j := 2
-		for j < len(s) && j < 8 && s[j] != ';' {
+		for j < len(s) && j < 12 && s[j] != ';' {
 			if s[j] < '0' || s[j] > '9' {
 				return 0, 0
 			}
-			val = val*10 + int(s[j]-'0')
+			if val < 100000 {
+				val = val*10 + int(s[j]-'0')
+			}
 			j++
 		}
 		if j > 2 && j < len(s) && s[j] == ';' && val > 0 && val < 128 {
@@ -234,7 +308,6 @@ func tryDecodeHTMLEntity(s []byte) (byte, int) {
 		}
 		return 0, 0
 	}
-	// Common named entities
 	switch {
 	case hasPrefixFold(s, "&lt;"):
 		return '<', 4
@@ -246,6 +319,16 @@ func tryDecodeHTMLEntity(s []byte) (byte, int) {
 		return '"', 6
 	case hasPrefixFold(s, "&apos;"):
 		return '\'', 6
+	case hasPrefixFold(s, "&comma;"):
+		return ',', 7
+	case hasPrefixFold(s, "&colon;"):
+		return ':', 7
+	case hasPrefixFold(s, "&sol;"):
+		return '/', 5
+	case hasPrefixFold(s, "&lpar;"):
+		return '(', 6
+	case hasPrefixFold(s, "&rpar;"):
+		return ')', 6
 	}
 	return 0, 0
 }
@@ -262,17 +345,15 @@ func hasPrefixFold(s []byte, p string) bool {
 	return true
 }
 
-// tryUnrollLookupChar collapses ${lower:X}, ${upper:X}, ${::-X}, ${env:BAR:-X} -> X.
 func tryUnrollLookupChar(s []byte) (byte, int) {
-	// Find first closing '}' within 32 bytes without nested '${'
 	limit := len(s)
-	if limit > 32 {
-		limit = 32
+	if limit > 36 {
+		limit = 36
 	}
 	end := -1
 	for i := 2; i < limit; i++ {
 		if s[i] == '$' && i+1 < limit && s[i+1] == '{' {
-			return 0, 0 // inner nested lookup will be unrolled when scanner reaches i
+			return 0, 0
 		}
 		if s[i] == '}' {
 			end = i
@@ -282,14 +363,13 @@ func tryUnrollLookupChar(s []byte) (byte, int) {
 	if end < 4 {
 		return 0, 0
 	}
-	inner := s[2:end] // e.g. "lower:j" or "::-j" or "env:FOO:-j"
+	inner := s[2:end]
 	if hasPrefixFold(inner, "lower:") && len(inner) == 7 {
 		return inner[6], end + 1
 	}
 	if hasPrefixFold(inner, "upper:") && len(inner) == 7 {
 		return inner[6], end + 1
 	}
-	// Default value syntax "...:-X" (used in ${::-j} and ${env:BAR:-j})
 	for i := 0; i+2 < len(inner); i++ {
 		if inner[i] == ':' && inner[i+1] == '-' && i+3 == len(inner) {
 			return inner[i+2], end + 1
@@ -298,27 +378,32 @@ func tryUnrollLookupChar(s []byte) (byte, int) {
 	return 0, 0
 }
 
-func canonicalize(src []byte, cv *canonicalView) {
-	var bufA [maxScanWindow]byte
-	var bufB [maxScanWindow]byte
-	n1, ch1 := decodePass(src, bufA[:], cv, 0)
-	if !ch1 {
-		copy(cv.normBuf[:n1], bufA[:n1])
-		cv.normLen = n1
-	} else {
-		cv.nestedLayers = 1
-		n2, ch2 := decodePass(bufA[:n1], bufB[:], cv, 1)
-		if !ch2 {
-			copy(cv.normBuf[:n2], bufB[:n2])
-			cv.normLen = n2
-		} else {
-			cv.nestedLayers = 2
-			n3, _ := decodePass(bufB[:n2], cv.normBuf[:], cv, 2)
-			cv.normLen = n3
+// canonicalizeSegment populates cv only when encoding escapes or embedded Base64 blobs exist.
+// When cv.hasDecoded == false, callers use the zero-copy raw segment directly!
+func canonicalizeSegment(src []byte, cv *canonicalView) {
+	cv.reset()
+	if len(src) == 0 {
+		return
+	}
+	if len(src) > canonicalSegmentCap {
+		src = src[:canonicalSegmentCap]
+	}
+	if hasEncodingTriggers(src) {
+		n1, ch1 := decodePass(src, cv.bufA[:], cv, 0)
+		if ch1 {
+			cv.hasDecoded = true
+			cv.nestedLayers = 1
+			n2, ch2 := decodePass(cv.bufA[:n1], cv.bufB[:], cv, 1)
+			if !ch2 {
+				copy(cv.normBuf[:n2], cv.bufB[:n2])
+				cv.normLen = n2
+			} else {
+				cv.nestedLayers = 2
+				n3, _ := decodePass(cv.bufB[:n2], cv.normBuf[:], cv, 2)
+				cv.normLen = n3
+			}
 		}
 	}
-
-	// Optional inner Base64 peek if token looks like Base64 or contains a clear B64 segment (len 16..384)
 	tryDecodeBase64Peek(src, cv)
 }
 
@@ -328,7 +413,19 @@ func isB64Char(b byte) bool {
 }
 
 func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
-	// Find longest contiguous Base64-like run of length >= 16
+	writePos := 0
+	// 1. If a JWT header token ("eyJ...") is present, always decode its header first (even if payload/sig is longer!)
+	if jwtIdx := bytes.Index(src, []byte("eyJ")); jwtIdx >= 0 {
+		end := jwtIdx + 3
+		for end < len(src) && isB64Char(src[end]) && src[end] != '=' {
+			end++
+		}
+		if end-jwtIdx >= 12 && end-jwtIdx <= 320 {
+			writePos = appendDecodedB64Token(src[jwtIdx:end], cv, writePos)
+		}
+	}
+
+	// 2. Also decode the longest Base64 token in the segment
 	bestStart, bestLen := 0, 0
 	curStart := -1
 	for i := 0; i < len(src); i++ {
@@ -336,13 +433,11 @@ func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
 			if curStart < 0 {
 				curStart = i
 			}
-		} else {
-			if curStart >= 0 {
-				if i-curStart > bestLen {
-					bestStart, bestLen = curStart, i-curStart
-				}
-				curStart = -1
+		} else if curStart >= 0 {
+			if i-curStart > bestLen {
+				bestStart, bestLen = curStart, i-curStart
 			}
+			curStart = -1
 		}
 	}
 	if curStart >= 0 && len(src)-curStart > bestLen {
@@ -351,11 +446,10 @@ func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
 	if bestLen < 16 {
 		return
 	}
-	if bestLen > 512 {
-		bestLen = 512
+	if bestLen > 680 {
+		bestLen = 680
 	}
 	seg := src[bestStart : bestStart+bestLen]
-	// Require mix of upper + lower/digit so plain words aren't decoded as B64 noise
 	hasUpper, hasLower, hasDigitOrPad := false, false, false
 	for _, b := range seg {
 		if b >= 'A' && b <= 'Z' {
@@ -369,8 +463,14 @@ func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
 	if !(hasUpper && (hasLower || hasDigitOrPad)) {
 		return
 	}
-	// Trim right to multiple of 4 if unpadded URL-safe
-	var decBuf [384]byte
+	_ = appendDecodedB64Token(seg, cv, writePos)
+}
+
+func appendDecodedB64Token(seg []byte, cv *canonicalView, writePos int) int {
+	if writePos+8 >= len(cv.b64Buf) {
+		return writePos
+	}
+	var decBuf [512]byte
 	enc := base64.StdEncoding
 	for _, b := range seg {
 		if b == '-' || b == '_' {
@@ -379,22 +479,22 @@ func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
 		}
 	}
 	trimmed := seg
-	if rem := len(trimmed) % 4; rem != 0 {
+	if len(trimmed)%4 != 0 {
 		enc = base64.RawURLEncoding
-		if enc == base64.RawURLEncoding {
-			for _, b := range seg {
-				if b == '+' || b == '/' {
-					enc = base64.RawStdEncoding
-					break
-				}
+		for _, b := range seg {
+			if b == '+' || b == '/' {
+				enc = base64.RawStdEncoding
+				break
 			}
 		}
 	}
+	if len(trimmed) > 680 {
+		trimmed = trimmed[:680]
+	}
 	n, err := enc.Decode(decBuf[:], trimmed)
 	if err != nil || n < 4 {
-		return
+		return writePos
 	}
-	// Keep decoded peek if printable ASCII ratio >= 0.70 or Java serialization magic
 	printable := 0
 	for i := 0; i < n; i++ {
 		c := decBuf[i]
@@ -405,10 +505,17 @@ func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
 	}
 	isJavaMagic := n >= 4 && decBuf[0] == 0xac && decBuf[1] == 0xed
 	if isJavaMagic || float64(printable)/float64(n) >= 0.72 {
-		if n > len(cv.b64Buf) {
-			n = len(cv.b64Buf)
+		if writePos > 0 && writePos < len(cv.b64Buf) {
+			cv.b64Buf[writePos] = ' '
+			writePos++
 		}
-		copy(cv.b64Buf[:n], decBuf[:n])
-		cv.b64Len = n
+		avail := len(cv.b64Buf) - writePos
+		if n > avail {
+			n = avail
+		}
+		copy(cv.b64Buf[writePos:writePos+n], decBuf[:n])
+		writePos += n
+		cv.b64Len = writePos
 	}
+	return writePos
 }

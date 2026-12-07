@@ -159,63 +159,66 @@ const (
 	// [48..63] = 16d Opaque Signed Byte 3/4-gram JL Sketch
 )
 
-// Tier 2 [64..127]: Extended Payload Refinement [64..87] + HTTP Protocol & Interaction [88..127] (PVec2x).
+// Tier 2 [64..127]: Extended Payload Refinement & Code/JS/Article Suppressors [64..87] + HTTP WAF/NDR Layer [88..127] (PVec2x).
 const (
-	// Sub-block 2A [64..79]: Extended Payload Sub-Primitives & Benign Suppressors (16d White-box)
+	// Sub-block 2A [64..83]: Extended Payload Sub-Primitives & Code/JS/Article Suppressors (20d White-box)
 	Dim2xSubSQLiUnionStack   = 64 // UNION SELECT / stacked query (; DROP/INSERT/UPDATE) sub-primitive
 	Dim2xSubSQLiTimeError    = 65 // Time-delay (SLEEP/WAITFOR/pg_sleep) & error-extraction SQLi sub-primitive
 	Dim2xSubXSSBreakout      = 66 // Quote/tag attribute context breakout ("><, ' on, </script>)
 	Dim2xSubXSSDOMSink       = 67 // JS execution & DOM exfiltration sink (document.cookie, eval, fetch, atob)
-	Dim2xSubDeserJavaJSON    = 68 // Java native serialization & Fastjson/Jackson @type gadget sub-primitive
+	Dim2xSubDeserJavaJSON    = 68 // Java native serialization & Fastjson/Jackson/Struts gadget sub-primitive
 	Dim2xSubDeserPHPPy       = 69 // PHP Object (O:N:") & Python Pickle (__reduce__/cos\nsystem) sub-primitive
 	Dim2xSubCMDiUnix         = 70 // Unix shell (/bin/sh, ${IFS}, $(), backticks, curl|sh) sub-primitive
 	Dim2xSubCMDiWinPS        = 71 // Windows cmd.exe / PowerShell (-enc, certutil, %COMSPEC%) sub-primitive
 	Dim2xSubJNDILookup       = 72 // Specific ${jndi:...} lookup & unrolled nested lookup co-occurrence
 	Dim2xSubSSTIEngine       = 73 // Template engine object graph traversal (__mro__, __globals__, T(java...))
-	Dim2xPosBiasFront        = 74 // Concentration of attack operators/primitives in leading 1/3 of input
-	Dim2xPosBiasTail         = 75 // Concentration of attack operators/primitives in trailing 1/3 (suffix injection)
-	Dim2xSuppressProse       = 76 // Benign suppressor: grammatical EN/CJK sentence structure without breakout syntax
-	Dim2xSuppressCodeDoc     = 77 // Benign suppressor: technical documentation, markdown code fence, tutorial prose
-	Dim2xSuppressSafeURI     = 78 // Benign suppressor: RFC-clean public HTTP(S) URL or standard email/contact
-	Dim2xSuppressCleanStruct = 79 // Benign suppressor: balanced clean JSON/GraphQL/JWT/regex without exploit sinks
-	// [80..87] = 8d Opaque Mid-Resolution Canonical Word/Token Sketch
-	Dim2xMidTokenSketchStart = 80
-	Dim2xMidTokenSketchCount = 8
+	Dim2xEvasionPackerObfusc = 74 // Malicious packer/evasion obfuscation (JSFuck, eval(function(p,a,c,k)), hex-array, non-alnum XOR, GhostBits)
+	Dim2xFormatProtoAnomaly  = 75 // Prototype pollution (__proto__/constructor.prototype) & C format-string (%n%n/%x%x%x) primitive
+	Dim2xSuppressProse       = 76 // Benign suppressor: grammatical EN/CJK sentence/article prose without breakout syntax
+	Dim2xSuppressMinifiedJS  = 77 // Benign suppressor: production minified/bundled JS (.min.js, Webpack/Vite/UMD/ESM/_0x AST-balanced bundle)
+	Dim2xSuppressSourceCode  = 78 // Benign suppressor: multi-language engineering source code (Go/Py/Java/TS/C/CSS, git diff, SQL DDL)
+	Dim2xSuppressArticleHTML = 79 // Benign suppressor: rich-text CMS HTML article (<p>/<div>/<h1>/<ul>/<a>) & Markdown tutorial doc
+	Dim2xSuppressSafeURI     = 80 // Benign suppressor: RFC-clean public HTTP(S) URL, clean route path, or standard email
+	Dim2xSuppressCleanStruct = 81 // Benign suppressor: balanced clean JSON/GraphQL/signed-JWT/regex without exploit sinks
+	Dim2xMultiPrimConfirm    = 82 // High-precision WAF confirmation: syntax/encoding breakout co-occurring with execution primitive & zero suppressors
+	Dim2xShortProbeRisk      = 83 // Short-payload (<=14B) high-risk probe detector (%0Aid, '|id|', ${7*7}, @(1+2), or 0=0#)
+	// [84..87] = 4d Opaque Mid-Resolution Canonical Word/Token Sketch
+	Dim2xMidTokenSketchStart = 84
+	Dim2xMidTokenSketchCount = 4
 
-	// Sub-block 2B [88..117]: HTTP Application Protocol & Req/Resp Interaction (30d White-box)
-	Dim2xHasHTTPCtx       = 88  // 1.0 when HTTP context is populated, 0.0 for bare payload
-	Dim2xHasRespCtx       = 89  // 1.0 when paired HTTP response is populated
-	Dim2xParamLocCode     = 90  // 0.0=whole-flow, 0.2=path, 0.4=query, 0.6=body, 0.8=header, 1.0=cookie
-	Dim2xHTTPMethodRisk   = 91  // HTTP verb mutation risk (GET=0.15, POST=0.65, PUT=0.80, DELETE=0.92, custom=1.0)
-	Dim2xHTTPPathDepth    = 92  // Normalized URL path segment depth
-	Dim2xHTTPPathDynRatio = 93  // Ratio of dynamic ({int}/{uuid}/{hex}) segments in path
-	Dim2xHTTPIsStaticExt  = 94  // Static frontend asset extension (.js/.css/.png/.woff)
-	Dim2xHTTPIsAuthLogin  = 95  // Login / OAuth / SSO / credential exchange endpoint & payload indicator
-	Dim2xHTTPIsAdmin      = 96  // Admin / management / config / script endpoint indicator
-	Dim2xHTTPIsBulkExport = 97  // Bulk export / backup / dataset download route or attachment indicator
-	Dim2xHTTPIsUpload     = 98  // Multipart form upload / binary file upload indicator
-	Dim2xHTTPIsWebhookRPC = 99  // Webhook callback / JSON-RPC / GraphQL / MCP invocation indicator
-	Dim2xHTTPDebugProbe   = 100 // Metadata/debug exposure probe (/.env, /.git, /actuator, /openapi, /swagger)
-	Dim2xHTTPBrowserUA    = 101 // Interactive browser User-Agent + Sec-Fetch / Accept-Language coherence
-	Dim2xHTTPScannerUA    = 102 // Automated scanner / CLI / SDK / AI-Agent User-Agent signal
-	Dim2xHTTPHasAuth      = 103 // Presence of Authorization header or session Cookie
-	Dim2xHTTPMaxParamAtk  = 104 // Max attack primitive activation across all parameters in the HTTP request
-	Dim2xHTTPAnomParamRat = 105 // Fraction of parameters deviating from clean scalar/identifier purity
-	Dim2xHTTPStatus2xx3xx = 106 // 1.0 for 2xx, 0.5 for 3xx redirect
-	Dim2xHTTPStatus401403 = 107 // 1.0 for 401/403 access denied or auth challenge
-	Dim2xHTTPStatus404    = 108 // 1.0 for 404/400/422 expected client error
-	Dim2xHTTPStatus5xx    = 109 // 1.0 for 5xx Server Error
-	Dim2xHTTPRespIsJSON   = 110 // 1.0 when response is structured JSON API payload
-	Dim2xHTTPRespIsHTML   = 111 // 1.0 when response is HTML page document
-	Dim2xHTTPRespAmpDump  = 112 // High response amplification / attachment download / bulk record dump signal
-	Dim2xHTTPLeakStackSQL = 113 // Unhandled stack trace / SQL error message leak (CWE-209)
-	Dim2xHTTPLeakSecret   = 114 // .env / private key / cloud AK credential leak (CWE-200)
-	Dim2xHTTPLeakDirList  = 115 // Web server directory listing exposure (CWE-548)
-	Dim2xHTTPEchoCmd      = 116 // OS command execution output echo (uid=0, root:x:0:0, ipconfig)
-	Dim2xHTTPCoupling     = 117 // Inbound exploit × outbound echo/leak/5xx/bulk-dump compromise coupling
-	// [118..119] = 2d Grey-box HTTP Structural Sequence Rhythm
-	Dim2xHTTPStructRhythmStart = 118
-	Dim2xHTTPStructRhythmCount = 2
+	// Sub-block 2B [88..119]: HTTP Application WAF & NDR Req/Resp Interaction (32d White-box)
+	Dim2xHasHTTPCtx           = 88  // 1.0 when HTTP context is populated, 0.0 for bare payload
+	Dim2xHasRespCtx           = 89  // 1.0 when paired HTTP response is populated
+	Dim2xParamLocCode         = 90  // 0.0=whole-flow, 0.2=path, 0.4=query, 0.6=body, 0.8=header, 1.0=cookie
+	Dim2xHTTPMethodRisk       = 91  // HTTP verb mutation risk (GET=0.15, POST=0.65, PUT=0.80, DELETE=0.92, custom=1.0)
+	Dim2xHTTPPathDepth        = 92  // Normalized URL path segment depth
+	Dim2xHTTPPathDynRatio     = 93  // Ratio of dynamic ({int}/{uuid}/{hex}) segments in path
+	Dim2xHTTPIsStaticExt      = 94  // Static frontend asset extension (.js/.css/.png/.woff)
+	Dim2xHTTPIsAuthLogin      = 95  // Login / OAuth / SSO / credential exchange endpoint & payload indicator
+	Dim2xHTTPIsAdmin          = 96  // Admin / management / config / script endpoint indicator
+	Dim2xHTTPIsBulkExport     = 97  // Bulk export / backup / dataset download route or attachment indicator
+	Dim2xHTTPIsUpload         = 98  // Multipart form upload / binary file upload indicator
+	Dim2xHTTPIsWebhookRPC     = 99  // Webhook callback / JSON-RPC / GraphQL / MCP invocation indicator
+	Dim2xHTTPDebugProbe       = 100 // Metadata/debug exposure probe (/.env, /.git, /actuator, /openapi, /swagger)
+	Dim2xHTTPBrowserUA        = 101 // Interactive browser User-Agent + Sec-Fetch / Accept-Language coherence
+	Dim2xHTTPScannerUA        = 102 // Automated scanner / CLI / SDK / AI-Agent User-Agent signal
+	Dim2xHTTPHasAuth          = 103 // Presence of Authorization header or session Cookie
+	Dim2xHTTPMaxParamAtk      = 104 // Max attack primitive activation across all parameters in the HTTP request
+	Dim2xHTTPAnomParamRat     = 105 // Fraction of parameters deviating from clean scalar/identifier purity
+	Dim2xHTTPStatus2xx3xx     = 106 // 1.0 for 2xx, 0.5 for 3xx redirect
+	Dim2xHTTPStatus401403     = 107 // 1.0 for 401/403 access denied or auth challenge
+	Dim2xHTTPStatus404        = 108 // 1.0 for 404/400/422 expected client error
+	Dim2xHTTPStatus5xx        = 109 // 1.0 for 5xx Server Error
+	Dim2xHTTPRespIsJSON       = 110 // 1.0 when response is structured JSON API payload
+	Dim2xHTTPRespIsHTML       = 111 // 1.0 when response is HTML page document
+	Dim2xHTTPRespAmpDump      = 112 // High response amplification / attachment download / bulk record dump signal
+	Dim2xHTTPLeakStackSQL     = 113 // Unhandled stack trace / SQL error message leak (CWE-209)
+	Dim2xHTTPLeakSecret       = 114 // .env / private key / cloud AK credential leak (CWE-200)
+	Dim2xHTTPLeakDirList      = 115 // Web server directory listing exposure (CWE-548)
+	Dim2xHTTPEchoCmd          = 116 // OS command execution output echo (uid=0, root:x:0:0, ipconfig)
+	Dim2xHTTPCoupling         = 117 // Inbound exploit × outbound echo/leak/5xx/bulk-dump compromise coupling
+	Dim2xHTTPWAFBypassHdr     = 118 // WAF/ACL bypass & smuggling header probe (X-Original-URL, X-Forwarded-For:127.0.0.1, CL+TE)
+	Dim2xHTTPWebShellInteract = 119 // Encrypted WebShell (Behinder/Godzilla/AntSword) non-browser dynamic-script high-entropy POST->200
 	// [120..127] = 8d Opaque HTTP Route + Header-Key + Response-Schema Sketch
 	Dim2xHTTPSketchStart = 120
 	Dim2xHTTPSketchCount = 8
@@ -272,10 +275,18 @@ const (
 	Dim4xProtoSOCKSTunnel    = 173 // SOCKS4/5 handshake or covert proxy tunnel magic
 	Dim4xWireRawEntropy      = 174 // Raw L4 stream high-entropy opaque/encrypted binary score
 	Dim4xProtoPortMismatch   = 175 // Detected wire protocol mismatches standard destination port (e.g. SSH on :80)
+	Dim4xSessQPSLog          = 176 // Normalized log of per-source session QPS: ln(1+RPS)/ln(501)
+	Dim4xSessParamFuzzRate   = 177 // High-frequency same-endpoint parameter mutation/fuzzing rate (SQLMap/ffuf/Intruder)
+	Dim4xSessMultiVectorAtk  = 178 // Single-source cross-CWE multi-vector attack family diversity score
+	Dim4xSessErrorStorm      = 179 // High-frequency 4xx/5xx error storm score (distinguishes active scanner from 200-OK SPA asset burst)
+	Dim4xSessUAJAMismatch    = 180 // Claimed browser HTTP User-Agent vs non-browser TLS JA3/JA4 / zero-static-asset spoofing mismatch
+	Dim4xSessPostMutationRat = 181 // Session high-frequency state-mutating POST/PUT/DELETE ratio
+	Dim4xSessEgressExfil     = 182 // NDR outbound / sustained high-entropy data exfiltration or implant stream score
+	Dim4xAttackerScore       = 183 // Real-time composite attacker attribution confidence [0..1] ("Who is attacking?")
 
-	// [176..191] = 16d Grey-box Packet Size × Direction × IAT Rhythm Spectrum
-	Dim4xPktRhythmStart = 176
-	Dim4xPktRhythmCount = 16
+	// [184..191] = 8d Grey-box Packet Size × Direction × IAT Rhythm Spectrum
+	Dim4xPktRhythmStart = 184
+	Dim4xPktRhythmCount = 8
 
 	// Sub-block 3B [192..255] = 64d Opaque High-Capacity Multi-Scale Wide Sketch
 	Dim4xWideSketchStart = 192
@@ -378,17 +389,21 @@ var allDimSpecs = func() [DimPVec4x]DimSpec {
 	add(71, 2, "sub_cmdi_win_ps", "Win/PS命令注入细分", "t2_ext_payload", InterpWhiteBox, "cmd /c、powershell -enc、certutil、%COMSPEC% Windows命令特征")
 	add(72, 2, "sub_jndi_lookup", "JNDI远程查找专有原语", "t2_ext_payload", InterpWhiteBox, "展开后 ${jndi:(ldap|rmi|dns|ldaps):// 精确共现（区分JNDI与SSTI）")
 	add(73, 2, "sub_ssti_engine", "SSTI模板反射链细分", "t2_ext_payload", InterpWhiteBox, "Jinja2双花括号对象链与SpEL/Freemarker类方法调用细分特征")
-	add(74, 2, "pos_bias_front", "首部攻击偏置", "t2_ext_payload", InterpWhiteBox, "前1/3区间内攻击元字符与危险原语富集度")
-	add(75, 2, "pos_bias_tail", "尾部注入偏置", "t2_ext_payload", InterpWhiteBox, "后1/3区间内攻击元字符富集度（抓正常业务值末尾拼接载荷）")
-	add(76, 2, "suppress_prose", "自然语句抑制器", "t2_benign_suppress", InterpWhiteBox, "含介词/冠词/助词的多词完整中英文自然句且无闭合逃逸（抑制敏感词误报）")
-	add(77, 2, "suppress_code_doc", "技术文档/代码块抑制器", "t2_benign_suppress", InterpWhiteBox, "Markdown代码围栏、SQL/JS教学示例说明等非攻击讨论上下文特征")
-	add(78, 2, "suppress_safe_uri", "合规URL/邮箱抑制器", "t2_benign_suppress", InterpWhiteBox, "标准公网HTTPS链接或合规邮箱/日期格式且无内网SSRF/逃逸符号")
-	add(79, 2, "suppress_clean_struct", "合规结构化数据抑制器", "t2_benign_suppress", InterpWhiteBox, "括号引号严格配平的干净JSON/GraphQL查询/标准签名JWT特征")
+	add(74, 2, "evasion_packer_obfusc", "恶意Packer/无字母混淆", "t2_ext_payload", InterpWhiteBox, "JSFuck/eval(p,a,c,k)/十六进制数组拼装/无字母异或WebShell/GhostBits绕过特征")
+	add(75, 2, "format_proto_anomaly", "原型链污染/格式化串", "t2_ext_payload", InterpWhiteBox, "__proto__/constructor.prototype原型链污染及%n%n/%x%x格式化字符串漏洞原语")
+	add(76, 2, "suppress_prose", "自然语句/长文抑制器", "t2_benign_suppress", InterpWhiteBox, "含自然句法结构的完整中英文对话与文章段落（无闭合逃逸语法）")
+	add(77, 2, "suppress_minified_js", "JS压缩混淆代码抑制器", "t2_benign_suppress", InterpWhiteBox, "Webpack/Vite/Terser/UMD/ESM前端压缩混淆JS Bundle特征（抑制DOM/函数误报）")
+	add(78, 2, "suppress_source_code", "多语言工程源码抑制器", "t2_benign_suppress", InterpWhiteBox, "Go/Python/Java/TS/C/CSS工程源代码、Git补丁与合法参数化SQL DDL特征")
+	add(79, 2, "suppress_article_html", "富文本/技术文章抑制器", "t2_benign_suppress", InterpWhiteBox, "Markdown技术文章代码围栏与无事件脚本注入的干净CMS富文本排版HTML特征")
+	add(80, 2, "suppress_safe_uri", "合规URL/路由/邮箱抑制", "t2_benign_suppress", InterpWhiteBox, "标准公网HTTPS链接、REST业务路径或合规邮箱格式且无内网SSRF/逃逸符号")
+	add(81, 2, "suppress_clean_struct", "合规结构化数据抑制器", "t2_benign_suppress", InterpWhiteBox, "括号引号严格配平的干净JSON/GraphQL查询/标准签名JWT/纯正则特征")
+	add(82, 2, "multi_prim_confirm", "多原语交叉确认锚", "t2_ext_payload", InterpWhiteBox, "语法/编码逃逸与执行原语共现且零业务抑制器的高置信WAF拦截信号")
+	add(83, 2, "short_probe_risk", "短载荷高危探针分", "t2_ext_payload", InterpWhiteBox, "<=14B短载荷中的换行命令/管道闭合/算术模板/永真探针特征")
 
-	for i := 0; i < 8; i++ {
-		idx := 80 + i
+	for i := 0; i < 4; i++ {
+		idx := 84 + i
 		add(idx, 2, fmt.Sprintf("mid_token_sketch_%d", i), fmt.Sprintf("词元中分辨指纹#%d", i),
-			"t2_token_sketch", InterpOpaque, "规范化词元与双词组合带符号哈希投影分量（降低中等长度载荷碰撞）")
+			"t2_token_sketch", InterpOpaque, "规范化词元与双词组合带符号哈希投影分量")
 	}
 
 	add(88, 2, "has_http_ctx", "存在HTTP上下文", "t2_http_ctx", InterpWhiteBox, "掩码位：1.0表示携带HTTP请求/响应上下文，0.0表示纯裸Payload")
@@ -421,12 +436,9 @@ var allDimSpecs = func() [DimPVec4x]DimSpec {
 	add(115, 2, "http_leak_dir_list", "目录遍历列表暴露", "t2_http_resp", InterpWhiteBox, "Index of / Web目录列表暴露强度 (CWE-548)")
 	add(116, 2, "http_echo_cmd", "系统命令回显信号", "t2_http_resp", InterpWhiteBox, "uid=0/root:x:0:0/Windows IP Configuration等命令执行回显强度")
 	add(117, 2, "http_coupling", "攻防因果得手耦合", "t2_http_resp", InterpWhiteBox, "入向攻击载荷与出向回显/报错/泄露/数据暴增的联合耦合度")
+	add(118, 2, "http_waf_bypass_hdr", "WAF绕过与伪造走私头", "t2_http_req", InterpWhiteBox, "X-Original-URL/X-Rewrite-URL/X-Forwarded-For:127.0.0.1及CL+TE走私伪造头")
+	add(119, 2, "http_webshell_interact", "加密WebShell通信拟态", "t2_http_resp", InterpWhiteBox, "非浏览器直连动态脚本发送高熵/Base64 POST并获紧凑200响应的冰蝎哥斯拉特征")
 
-	for i := 0; i < 2; i++ {
-		idx := 118 + i
-		add(idx, 2, fmt.Sprintf("http_struct_rhythm_%d", i), fmt.Sprintf("HTTP结构谱#%d", i),
-			"t2_http_rhythm", InterpGreyBox, "HTTP方法/参数位置/头部/响应块角色序列转移压缩分量")
-	}
 	for i := 0; i < 8; i++ {
 		idx := 120 + i
 		add(idx, 2, fmt.Sprintf("http_schema_sketch_%d", i), fmt.Sprintf("HTTP路由骨架指纹#%d", i),
@@ -486,9 +498,17 @@ var allDimSpecs = func() [DimPVec4x]DimSpec {
 	add(173, 3, "proto_socks_tunnel", "SOCKS/代理隧道特征", "t3_raw_proto", InterpWhiteBox, "SOCKS4/5协商字节流或HTTP CONNECT代理隧道特征")
 	add(174, 3, "wire_raw_entropy", "原始流全加密/高熵度", "t3_raw_proto", InterpWhiteBox, "非TLS明文端口上出现接近8bit均匀分布的未知加密/混淆二进制流评分")
 	add(175, 3, "proto_port_mismatch", "协议与标准端口失配", "t3_raw_proto", InterpWhiteBox, "识别出的协议魔数与目标常见端口不一致（如80端口跑SSH/JRMP）")
+	add(176, 3, "sess_qps_log", "单源高频QPS对数", "t3_attacker_profile", InterpWhiteBox, "单源会话每秒请求速率对数 ln(1+RPS)/ln(501)")
+	add(177, 3, "sess_param_fuzz_rate", "同端点高频参数变异率", "t3_attacker_profile", InterpWhiteBox, "单源对同一路由高频变异参数(SQLMap/ffuf/Intruder)Fuzz爆破强度")
+	add(178, 3, "sess_multi_vector_atk", "单源跨CWE多向量密度", "t3_attacker_profile", InterpWhiteBox, "同一源会话在时间窗内命中多种不同CWE攻击原语的交叉确认分")
+	add(179, 3, "sess_error_storm", "高频4xx/5xx错误风暴", "t3_attacker_profile", InterpWhiteBox, "高频请求耦合高4xx/5xx错误率（区分200-OK前端静态突发与扫描爆破风暴）")
+	add(180, 3, "sess_ua_ja_mismatch", "UA与TLS指纹伪造失配", "t3_attacker_profile", InterpWhiteBox, "HTTP声称主流浏览器UA但TLS无GREASE/h2或零静态资源的伪装扫描器特征")
+	add(181, 3, "sess_post_mutation_rat", "高频写请求突变占比", "t3_attacker_profile", InterpWhiteBox, "单源会话中高频POST/PUT/DELETE写操作占比（撞库/批量利用/WebShell）")
+	add(182, 3, "sess_egress_exfil", "NDR异常外带/驻留流分", "t3_attacker_profile", InterpWhiteBox, "持续高熵大流量外带或异常驻留控制通道特征")
+	add(183, 3, "attacker_composite_score", "攻击源综合锁定置信度", "t3_attacker_profile", InterpWhiteBox, "融合高频Fuzz/多向量命中/错误风暴/指纹伪造的实时攻击者锁定分(找出谁在攻击)")
 
-	for i := 0; i < 16; i++ {
-		idx := 176 + i
+	for i := 0; i < 8; i++ {
+		idx := 184 + i
 		add(idx, 3, fmt.Sprintf("pkt_iat_rhythm_%d", i), fmt.Sprintf("包序列时序谱#%d", i),
 			"t3_pkt_rhythm", InterpGreyBox, "数据包方向×长度分桶二阶转移与IAT自相关正交压缩分量")
 	}
@@ -660,17 +680,17 @@ func dimIntraBlockWeight(idx int) float32 {
 		return 0.75 // Tier 1 syntax transition
 	case idx >= 48 && idx < 64:
 		return 0.85 // Tier 1 N-gram sketch
-	case idx >= 64 && idx < 80:
-		return 1.25 // Tier 2 extended payload sub-primitives & benign suppressors
-	case idx >= 80 && idx < 88:
-		return 0.80 // Tier 2 mid-res token sketch
-	case idx >= 88 && idx < 118:
-		return 1.20 // Tier 2 HTTP context & interaction metrics
-	case idx >= 118 && idx < 128:
-		return 0.70 // Tier 2 HTTP rhythm & route sketch
-	case idx >= 128 && idx < 176:
-		return 1.20 // Tier 3 transport/TLS/timing/raw-proto metrics
-	case idx >= 176 && idx < 192:
+	case idx >= 64 && idx < 84:
+		return 1.30 // Tier 2 extended payload sub-primitives & code/JS/article suppressors
+	case idx >= 84 && idx < 88:
+		return 0.75 // Tier 2 mid-res token sketch
+	case idx >= 88 && idx < 120:
+		return 1.25 // Tier 2 HTTP WAF/NDR context & interaction metrics
+	case idx >= 120 && idx < 128:
+		return 0.70 // Tier 2 HTTP route/schema sketch
+	case idx >= 128 && idx < 184:
+		return 1.25 // Tier 3 NDR transport/TLS/high-freq attacker attribution metrics
+	case idx >= 184 && idx < 192:
 		return 0.75 // Tier 3 packet/IAT rhythm
 	default:
 		return 1.00

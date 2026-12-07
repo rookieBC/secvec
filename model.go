@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"sort"
 )
 
 var (
@@ -30,6 +29,9 @@ type Prototype struct {
 	RawMean    []float32 `json:"raw_mean"`    // Mean raw vector for white-box driver attribution
 	RadiusP95  float32   `json:"radius_p95"`  // 95th-percentile cosine distance within sub-cluster
 	Count      int       `json:"count"`       // Number of training samples assigned
+
+	blockNormSq [4]float64
+	normReady   bool
 }
 
 // ClassEntry stores taxonomy metadata and learned prototypes for a single class.
@@ -48,6 +50,9 @@ type mlpWeights struct {
 	B1         []float32 `json:"b1"` // [HiddenDim]
 	W2         []float32 `json:"w2"` // [OutClasses * HiddenDim]
 	B2         []float32 `json:"b2"` // [OutClasses]
+
+	w1T []float32 // Column-major [InputDim * HiddenDim] for sparse zero-skipping SAXPY
+	w2T []float32 // Column-major [HiddenDim * OutClasses] for ReLU-sparse SAXPY
 }
 
 // Model is a dynamic-dimension (64 / 128 / 256), serializable security vector classifier combining:
@@ -65,6 +70,12 @@ type Model struct {
 	ProtoTemp      float32      `json:"proto_temp"`
 	MLPTemp        float32      `json:"mlp_temp"`
 	MLP            *mlpWeights  `json:"mlp,omitempty"`
+
+	totalProtos   int
+	protoColT     []float32    // Column-major [InputDim * totalProtos] for sparse SAXPY dot products
+	protoInvNorm  [16][]float32 // Cached 1/sqrt(db) per 4-bit activeBlock mask
+	classProtoOff []int        // Prefix sum [len(Classes)+1] into flattened prototypes
+	fastReady     bool
 }
 
 // ClassScore holds a candidate class probability and similarity score.
@@ -150,6 +161,7 @@ func (m *Model) Clone() *Model {
 		mlpCopy.B2 = append([]float32(nil), m.MLP.B2...)
 		cp.MLP = &mlpCopy
 	}
+	cp.refreshProtoNormCache()
 	return &cp
 }
 
@@ -212,6 +224,7 @@ func (m *Model) Downgrade(targetDim int) (*Model, error) {
 			B2:         append([]float32(nil), m.MLP.B2...),
 		}
 	}
+	out.refreshProtoNormCache()
 	return out, nil
 }
 
@@ -284,7 +297,111 @@ func (m *Model) Upgrade(targetDim int) (*Model, error) {
 			B2:         append([]float32(nil), m.MLP.B2...),
 		}
 	}
+	out.refreshProtoNormCache()
 	return out, nil
+}
+
+// refreshProtoNormCache precomputes per-64d-block weighted prototype L2^2 norms
+// and column-major sparse SAXPY matrices (protoColT, w1T, w2T) so PredictSlice skips
+// zero input coordinates and ReLU-inactive hidden units automatically.
+func (m *Model) refreshProtoNormCache() {
+	if m == nil {
+		return
+	}
+	D := m.effectiveDim()
+	fw := m.FeatureWeights
+	totalP := 0
+	m.classProtoOff = make([]int, len(m.Classes)+1)
+	for ci := range m.Classes {
+		m.classProtoOff[ci] = totalP
+		protos := m.Classes[ci].Prototypes
+		for pi := range protos {
+			p := &protos[pi]
+			p.blockNormSq = [4]float64{}
+			n := minInt(D, minInt(len(p.UnitCenter), len(fw)))
+			for b := 0; b*64+64 <= n && b < 4; b++ {
+				base := b * 64
+				var sum float64
+				for off := 0; off < 64; off++ {
+					idx := base + off
+					bv := float64(p.UnitCenter[idx])
+					sum += float64(fw[idx]) * bv * bv
+				}
+				p.blockNormSq[b] = sum
+			}
+			p.normReady = true
+		}
+		totalP += len(protos)
+	}
+	m.classProtoOff[len(m.Classes)] = totalP
+	m.totalProtos = totalP
+
+	if totalP > 0 && len(fw) >= D {
+		colT := make([]float32, D*totalP)
+		var invMasks [16][]float32
+		numBlocks := D / 64
+		maxMask := 1 << uint(numBlocks)
+		for mask := 1; mask < maxMask && mask < 16; mask++ {
+			invMasks[mask] = make([]float32, totalP)
+		}
+		pFlat := 0
+		for ci := range m.Classes {
+			for pi := range m.Classes[ci].Prototypes {
+				p := &m.Classes[ci].Prototypes[pi]
+				if len(p.UnitCenter) >= D {
+					for d := 0; d < D; d++ {
+						colT[d*totalP+pFlat] = p.UnitCenter[d]
+					}
+				}
+				for mask := 1; mask < maxMask && mask < 16; mask++ {
+					var db float64
+					for b := 0; b < numBlocks && b < 4; b++ {
+						if (mask & (1 << uint(b))) != 0 {
+							db += p.blockNormSq[b]
+						}
+					}
+					if db >= 1e-12 {
+						invMasks[mask][pFlat] = float32(1.0 / math.Sqrt(db))
+					}
+				}
+				pFlat++
+			}
+		}
+		m.protoColT = colT
+		m.protoInvNorm = invMasks
+		m.fastReady = true
+	} else {
+		m.fastReady = false
+	}
+
+	if m.MLP != nil && m.MLP.HiddenDim > 0 && m.MLP.OutClasses > 0 {
+		inD := m.MLP.InputDim
+		if inD <= 0 {
+			inD = D
+		}
+		H := m.MLP.HiddenDim
+		C := m.MLP.OutClasses
+		if len(m.MLP.W1) >= H*inD {
+			w1T := make([]float32, inD*H)
+			for h := 0; h < H; h++ {
+				row := m.MLP.W1[h*inD : (h+1)*inD]
+				for d := 0; d < inD; d++ {
+					w1T[d*H+h] = row[d]
+				}
+			}
+			m.MLP.w1T = w1T
+		}
+		if len(m.MLP.W2) >= C*H {
+			w2T := make([]float32, H*C)
+			for c := 0; c < C; c++ {
+				row := m.MLP.W2[c*H : (c+1)*H]
+				for h := 0; h < H; h++ {
+					w2T[h*C+c] = row[h]
+				}
+			}
+			m.MLP.w2T = w2T
+		}
+	}
 }
 
 func (m *Model) effectiveDim() int {
@@ -303,14 +420,12 @@ func prepareMLPInputInto(dst, raw, unit []float32, space SpaceKind) {
 	case SpaceFlow:
 		for i := 0; i < n; i++ {
 			switch {
-			case i >= 88 && i <= 117:
-				dst[i] = raw[i] * 1.40 // Prioritize white-box HTTP protocol & interaction dimensions
-			case (i >= 24 && i <= 39) || (i >= 64 && i <= 79):
-				dst[i] = raw[i] // Keep canonicalized payload security primitives & benign suppressors
+			case i >= 88 && i <= 119:
+				dst[i] = raw[i] * 1.40 // Prioritize white-box HTTP WAF/NDR protocol & interaction dimensions
+			case (i >= 24 && i <= 39) || (i >= 64 && i <= 83):
+				dst[i] = raw[i] // Keep canonicalized payload security primitives & code/JS/article suppressors
 			case i < 24:
 				dst[i] = raw[i] * 0.40 // Damp raw parameter scalar morphology
-			case i >= 118 && i <= 119:
-				dst[i] = unit[i] * 0.45 // HTTP structural sequence rhythm
 			default:
 				dst[i] = unit[i] * 0.15 // Damp parameter/route hash sketches so unseen URLs generalize
 			}
@@ -318,11 +433,11 @@ func prepareMLPInputInto(dst, raw, unit []float32, space SpaceKind) {
 	case SpaceWire:
 		for i := 0; i < n; i++ {
 			switch {
-			case i >= 128 && i <= 175:
-				dst[i] = raw[i] * 1.35 // Prioritize white-box L4/TLS/Session/RawProto metrics
+			case i >= 128 && i <= 183:
+				dst[i] = raw[i] * 1.35 // Prioritize white-box L4/TLS/High-Freq Attacker/RawProto metrics
 			case allDimSpecs[i].Kind == InterpWhiteBox:
 				dst[i] = raw[i] * 0.80
-			case i >= 176 && i <= 191:
+			case i >= 184 && i <= 191:
 				dst[i] = unit[i] * 0.85 // Packet rhythm spectrum
 			default:
 				dst[i] = unit[i] * 0.25 // Damp opaque sketches for cross-host generalization
@@ -403,21 +518,141 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 
 	maxSim := float32(-1.0)
 	maxProtoClass := 0
-	for c, ce := range m.Classes {
-		best := float32(-1.0)
-		bIdx := 0
-		for pi, p := range ce.Prototypes {
-			sim := WeightedActiveCosine(u, p.UnitCenter, m.FeatureWeights)
-			if sim > best {
-				best = sim
-				bIdx = pi
+	var sWQ [DimPVec4x]float32
+	var activeBlock [4]bool
+	activeMask := 0
+	numBlocks := minInt(D, len(m.FeatureWeights)) / 64
+	var da float64
+	for b := 0; b < numBlocks && b < 4; b++ {
+		base := b * 64
+		if b > 0 {
+			var qEnergy float32
+			uq := u[base : base+64]
+			_ = uq[63]
+			for off := 0; off < 64; off += 4 {
+				x0, x1, x2, x3 := uq[off], uq[off+1], uq[off+2], uq[off+3]
+				qEnergy += x0*x0 + x1*x1 + x2*x2 + x3*x3
+			}
+			if qEnergy < 1e-10 {
+				continue
 			}
 		}
-		protoSim[c] = best
-		bestProtoIdx[c] = bIdx
-		if best > maxSim {
-			maxSim = best
-			maxProtoClass = c
+		activeBlock[b] = true
+		activeMask |= 1 << uint(b)
+		uq := u[base : base+64]
+		fw := m.FeatureWeights[base : base+64]
+		wq := sWQ[base : base+64]
+		_, _, _ = uq[63], fw[63], wq[63]
+		for off := 0; off < 64; off++ {
+			a := uq[off]
+			wa := fw[off] * a
+			wq[off] = wa
+			da += float64(wa) * float64(a)
+		}
+	}
+
+	if m.fastReady && m.totalProtos > 0 && activeMask > 0 && activeMask < 16 && len(m.protoInvNorm[activeMask]) == m.totalProtos {
+		totalP := m.totalProtos
+		var sDots [256]float32
+		var dots []float32
+		if totalP <= len(sDots) {
+			dots = sDots[:totalP]
+		} else {
+			dots = make([]float32, totalP)
+		}
+		if da >= 1e-12 {
+			for b := 0; b < numBlocks && b < 4; b++ {
+				if !activeBlock[b] {
+					continue
+				}
+				base := b * 64
+				for d := base; d < base+64; d++ {
+					wq := sWQ[d]
+					if wq == 0 {
+						continue
+					}
+					col := m.protoColT[d*totalP : (d+1)*totalP]
+					for p := 0; p < totalP; p++ {
+						dots[p] += wq * col[p]
+					}
+				}
+			}
+			invDA := float32(1.0 / math.Sqrt(da))
+			invNorms := m.protoInvNorm[activeMask]
+			for c := 0; c < numC; c++ {
+				pStart, pEnd := m.classProtoOff[c], m.classProtoOff[c+1]
+				best := float32(-1.0)
+				bIdx := 0
+				for pFlat := pStart; pFlat < pEnd; pFlat++ {
+					sim := dots[pFlat] * invDA * invNorms[pFlat]
+					if sim > best {
+						best = sim
+						bIdx = pFlat - pStart
+					}
+				}
+				protoSim[c] = best
+				bestProtoIdx[c] = bIdx
+				if best > maxSim {
+					maxSim = best
+					maxProtoClass = c
+				}
+			}
+		} else {
+			for c := 0; c < numC; c++ {
+				protoSim[c] = 0
+				bestProtoIdx[c] = 0
+			}
+			maxSim = 0
+		}
+	} else {
+		for c := range m.Classes {
+			ce := &m.Classes[c]
+			best := float32(-1.0)
+			bIdx := 0
+			for pi := range ce.Prototypes {
+				p := &ce.Prototypes[pi]
+				var sim float32
+				if da >= 1e-12 && len(p.UnitCenter) >= numBlocks*64 {
+					var num32 float32
+					var db float64
+					for b := 0; b < numBlocks && b < 4; b++ {
+						if !activeBlock[b] {
+							continue
+						}
+						base := b * 64
+						wq := sWQ[base : base+64]
+						uc := p.UnitCenter[base : base+64]
+						_, _ = wq[63], uc[63]
+						for off := 0; off < 64; off += 4 {
+							num32 += wq[off]*uc[off] + wq[off+1]*uc[off+1] + wq[off+2]*uc[off+2] + wq[off+3]*uc[off+3]
+						}
+						if p.normReady {
+							db += p.blockNormSq[b]
+						} else {
+							fw := m.FeatureWeights[base : base+64]
+							_ = fw[63]
+							for off := 0; off < 64; off++ {
+								bv := float64(uc[off])
+								db += float64(fw[off]) * bv * bv
+							}
+						}
+					}
+					denom := math.Sqrt(da * db)
+					if denom >= 1e-12 {
+						sim = float32(float64(num32) / denom)
+					}
+				}
+				if sim > best {
+					best = sim
+					bIdx = pi
+				}
+			}
+			protoSim[c] = best
+			bestProtoIdx[c] = bIdx
+			if best > maxSim {
+				maxSim = best
+				maxProtoClass = c
+			}
 		}
 	}
 
@@ -461,14 +696,33 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 			hidden = make([]float32, H)
 		}
 		usableD := minInt(D, mlpInDim)
-		for h := 0; h < H; h++ {
-			sum := m.MLP.B1[h]
-			row := m.MLP.W1[h*mlpInDim : h*mlpInDim+usableD]
+		if len(m.MLP.w1T) >= usableD*H {
+			copy(hidden, m.MLP.B1[:H])
 			for d := 0; d < usableD; d++ {
-				sum += row[d] * x[d]
+				xd := x[d]
+				if xd == 0 {
+					continue
+				}
+				col := m.MLP.w1T[d*H : (d+1)*H]
+				for h := 0; h < H; h++ {
+					hidden[h] += xd * col[h]
+				}
 			}
-			if sum > 0 {
-				hidden[h] = sum
+			for h := 0; h < H; h++ {
+				if hidden[h] < 0 {
+					hidden[h] = 0
+				}
+			}
+		} else {
+			for h := 0; h < H; h++ {
+				sum := m.MLP.B1[h]
+				row := m.MLP.W1[h*mlpInDim : h*mlpInDim+usableD]
+				for d := 0; d < usableD; d++ {
+					sum += row[d] * x[d]
+				}
+				if sum > 0 {
+					hidden[h] = sum
+				}
 			}
 		}
 
@@ -487,16 +741,40 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 			invMTemp = 1.0 / float64(m.MLPTemp)
 		}
 		maxLogit := -1e30
-		for c := 0; c < mlpOut; c++ {
-			sum := m.MLP.B2[c]
-			row := m.MLP.W2[c*H : (c+1)*H]
+		if len(m.MLP.w2T) >= H*m.MLP.OutClasses && mlpOut <= 64 {
+			var sLogits32 [64]float32
+			logits32 := sLogits32[:mlpOut]
+			copy(logits32, m.MLP.B2[:mlpOut])
+			fullC := m.MLP.OutClasses
 			for h := 0; h < H; h++ {
-				sum += row[h] * hidden[h]
+				hh := hidden[h]
+				if hh <= 0 {
+					continue
+				}
+				col := m.MLP.w2T[h*fullC : h*fullC+mlpOut]
+				for c := 0; c < mlpOut; c++ {
+					logits32[c] += hh * col[c]
+				}
 			}
-			sc := float64(sum) * invMTemp
-			logits[c] = sc
-			if sc > maxLogit {
-				maxLogit = sc
+			for c := 0; c < mlpOut; c++ {
+				sc := float64(logits32[c]) * invMTemp
+				logits[c] = sc
+				if sc > maxLogit {
+					maxLogit = sc
+				}
+			}
+		} else {
+			for c := 0; c < mlpOut; c++ {
+				sum := m.MLP.B2[c]
+				row := m.MLP.W2[c*H : (c+1)*H]
+				for h := 0; h < H; h++ {
+					sum += row[h] * hidden[h]
+				}
+				sc := float64(sum) * invMTemp
+				logits[c] = sc
+				if sc > maxLogit {
+					maxLogit = sc
+				}
 			}
 		}
 		var sumExp float64
@@ -538,9 +816,16 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 			atkMass += finalScore[c]
 		}
 	}
-	sort.Slice(order, func(i, j int) bool {
-		return finalScore[order[i]] > finalScore[order[j]]
-	})
+	for i := 1; i < numC; i++ {
+		v := order[i]
+		sv := finalScore[v]
+		j := i - 1
+		for j >= 0 && finalScore[order[j]] < sv {
+			order[j+1] = order[j]
+			j--
+		}
+		order[j+1] = v
+	}
 
 	winIdx := order[0]
 	winEntry := m.Classes[winIdx]
@@ -620,8 +905,16 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 }
 
 func explainDriversSlice(rawVec, protoMean, fw []float32, topK int) []DimExplanation {
+	if topK <= 0 {
+		topK = 5
+	}
+	const maxStackTop = 8
+	if topK > maxStackTop {
+		topK = maxStackTop
+	}
 	n := minInt(len(rawVec), minInt(len(protoMean), minInt(len(fw), DimPVec4x)))
-	out := make([]DimExplanation, 0, 16)
+	var top [maxStackTop]DimExplanation
+	cnt := 0
 	for i := 0; i < n; i++ {
 		sp := allDimSpecs[i]
 		if sp.Kind != InterpWhiteBox || rawVec[i] < 0.05 {
@@ -632,7 +925,10 @@ func explainDriversSlice(rawVec, protoMean, fw []float32, topK int) []DimExplana
 		if contrib < 0.04 {
 			continue
 		}
-		out = append(out, DimExplanation{
+		if cnt == topK && contrib <= top[cnt-1].Contribution {
+			continue
+		}
+		de := DimExplanation{
 			Index:        i,
 			Tier:         sp.Tier,
 			Name:         sp.Name,
@@ -641,14 +937,24 @@ func explainDriversSlice(rawVec, protoMean, fw []float32, topK int) []DimExplana
 			Kind:         sp.Kind,
 			Value:        rawVec[i],
 			Contribution: contrib,
-		})
+		}
+		pos := cnt
+		if pos == topK {
+			pos = topK - 1
+		} else {
+			cnt++
+		}
+		for pos > 0 && top[pos-1].Contribution < contrib {
+			top[pos] = top[pos-1]
+			pos--
+		}
+		top[pos] = de
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Contribution > out[j].Contribution
-	})
-	if topK > 0 && len(out) > topK {
-		out = out[:topK]
+	if cnt == 0 {
+		return nil
 	}
+	out := make([]DimExplanation, cnt)
+	copy(out, top[:cnt])
 	return out
 }
 
@@ -699,6 +1005,7 @@ func (m *Model) LearnIncrementalSlice(meta ClassMeta, rawVecs [][]float32, maxPr
 	for i := range m.Classes {
 		if m.Classes[i].Meta.Name == meta.Name {
 			m.Classes[i].Prototypes = append(m.Classes[i].Prototypes, protos...)
+			m.refreshProtoNormCache()
 			return nil
 		}
 	}
@@ -707,6 +1014,7 @@ func (m *Model) LearnIncrementalSlice(meta ClassMeta, rawVecs [][]float32, maxPr
 		Prototypes: protos,
 		TrainedMLP: false,
 	})
+	m.refreshProtoNormCache()
 	return nil
 }
 
@@ -797,11 +1105,13 @@ func DecodeModel(b []byte) (*Model, error) {
 				m.InputDim = DimPVec
 			}
 		}
+		m.refreshProtoNormCache()
 		return &m, nil
 	}
 	if err := m.UnmarshalBinary(b); err != nil {
 		return nil, err
 	}
+	m.refreshProtoNormCache()
 	return &m, nil
 }
 

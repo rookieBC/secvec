@@ -268,6 +268,7 @@ func Train(samples []Sample, cfg TrainConfig) (*Model, error) {
 		m.MLP = mlp
 		m.MLPTemp = optTemp
 	}
+	m.refreshProtoNormCache()
 	return m, nil
 }
 
@@ -348,17 +349,15 @@ func computeTierLocalFisherWeights(labels []string, byLabel map[string][][]float
 			fw[base+off] = float32(rawW[off] / meanW)
 		}
 	}
-	// Apply domain subspace focus for Flow (HTTP [88..117]) and Wire (Transport [128..191])
+	// Apply domain subspace focus for Flow (HTTP [88..119]) and Wire (Transport & High-Freq Attacker [128..183])
 	switch space {
 	case SpaceFlow:
 		for d := 0; d < D; d++ {
 			switch {
-			case d >= 88 && d <= 117:
+			case d >= 88 && d <= 119:
 				fw[d] *= 1.85
-			case (d >= 24 && d <= 39) || (d >= 64 && d <= 79):
+			case (d >= 24 && d <= 39) || (d >= 64 && d <= 83):
 				fw[d] *= 1.05
-			case d >= 118 && d <= 119:
-				fw[d] *= 0.45
 			default:
 				fw[d] *= 0.15
 			}
@@ -366,9 +365,9 @@ func computeTierLocalFisherWeights(labels []string, byLabel map[string][][]float
 	case SpaceWire:
 		for d := 0; d < D; d++ {
 			switch {
-			case d >= 128 && d <= 175:
+			case d >= 128 && d <= 183:
 				fw[d] *= 1.75
-			case d >= 176 && d <= 191:
+			case d >= 184 && d <= 191:
 				fw[d] *= 0.85
 			case allDimSpecs[d].Kind == InterpOpaque:
 				fw[d] *= 0.20
@@ -583,14 +582,20 @@ func trainMatryoshkaFocalMLP(samples []Sample, labelToID map[string]int, isAttac
 	var sumCW float64
 	for c := 0; c < numC; c++ {
 		if classCounts[c] > 0 {
-			classW[c] = 1.0 / math.Sqrt(float64(classCounts[c]))
+			classW[c] = 1.0 / math.Pow(float64(classCounts[c]), 0.78)
 			sumCW += classW[c]
 		}
 	}
 	meanCW := sumCW / float64(numC)
 	for c := 0; c < numC; c++ {
 		if meanCW > 0 {
-			classW[c] /= meanCW
+			w := classW[c] / meanCW
+			if w < 0.25 {
+				w = 0.25
+			} else if w > 3.5 {
+				w = 3.5
+			}
+			classW[c] = w
 		} else {
 			classW[c] = 1.0
 		}
@@ -701,6 +706,21 @@ func trainMatryoshkaFocalMLP(samples []Sample, labelToID map[string]int, isAttac
 			}
 			dLogits[c] = (probs[c] - targetP) * sampleWeight
 		}
+		// Direct WAF False-Positive Barrier Loss: penalize total attack probability mass on benign samples
+		// without distorting benign-vs-benign sub-anchor boundaries!
+		if !isAttackClass[y] && activeD >= DimPVec2x && atkProb > 0.04 && cfg.HardNegBoost > 0 {
+			fpScale := cfg.HardNegBoost * 0.68 * classW[y] * lossScale
+			if isHardNeg {
+				fpScale *= 1.45
+			}
+			for c := 0; c < numC; c++ {
+				if isAttackClass[c] {
+					dLogits[c] += probs[c] * (1.0 - atkProb) * fpScale
+				} else {
+					dLogits[c] -= probs[c] * atkProb * fpScale
+				}
+			}
+		}
 
 		for c := 0; c < numC; c++ {
 			dl := dLogits[c]
@@ -736,9 +756,10 @@ func trainMatryoshkaFocalMLP(samples []Sample, labelToID map[string]int, isAttac
 		cosFactor := 0.5 * (1.0 + math.Cos(math.Pi*float64(ep)/float64(cfg.Epochs)))
 		lr := cfg.LearningRate * (0.05 + 0.95*cosFactor)
 
-		for start := 0; start < N; start += cfg.BatchSize {
+		for start := 0; start < N; {
 			end := start + cfg.BatchSize
-			if end > N {
+			// Merge small tail remainders (< half batch) into final batch so Adam RMS never amplifies tiny-batch noise
+			if end > N || (N-end) < cfg.BatchSize/2 {
 				end = N
 			}
 			bsz := float64(end - start)
@@ -755,23 +776,28 @@ func trainMatryoshkaFocalMLP(samples []Sample, labelToID map[string]int, isAttac
 
 				if matW > 0 {
 					accumSampleGrad(x, y, hn, D, 1.0-matW*0.5)
-					// Matryoshka Subspace Regularization: keep 64d / 128d prefixes sharp!
+					// Matryoshka Subspace Regularization: keep 64d / 128d prefixes sharp,
+					// damping hard-negatives at 64d where Tier-2 [76..81] suppressors are absent!
 					subD := DimPVec
 					if D == DimPVec4x && (bi&1 == 1) {
 						subD = DimPVec2x
 					}
-					// Only run prefix regularization if prefix [0..subD) is non-zero
 					var prefEnergy float32
 					for d := 0; d < subD; d++ {
 						prefEnergy += x[d] * x[d]
 					}
 					if prefEnergy > 1e-6 {
-						accumSampleGrad(x, y, hn, subD, matW)
+						subScale := matW
+						if hn && subD == DimPVec {
+							subScale = matW * 0.25
+						}
+						accumSampleGrad(x, y, false, subD, subScale)
 					}
 				} else {
 					accumSampleGrad(x, y, hn, D, 1.0)
 				}
 			}
+			start = end
 
 			step++
 			invB := 1.0 / bsz

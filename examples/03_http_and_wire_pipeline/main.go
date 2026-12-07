@@ -118,6 +118,8 @@ func main() {
 			fmt.Printf("  Wire 256d -> WireClass=%-19s (%s, conf=%.2f)\n",
 				rep.WireVerdict.Label, rep.WireVerdict.Meta.Description, rep.WireVerdict.Confidence)
 		}
+		fmt.Printf("  Attacker  -> IsAttacker=%-5v | Role=%-18s | Score=%.2f | HighFreq=%v | ExploitOK=%v\n",
+			rep.Attacker.IsAttacker, rep.Attacker.Role, rep.Attacker.Score, rep.Attacker.HighFrequency, rep.Attacker.ExploitSuccess)
 	}
 	if err := sc.Err(); err != nil {
 		panic(err)

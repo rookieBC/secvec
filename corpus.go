@@ -276,16 +276,20 @@ func BuildPayloadBenchmarkDataset() (trainSet, holdoutSet []Sample) {
 		ClassSuspiciousObfusc: {
 			"%25%33%31%25%32%37%25%32%30%25%34%66%25%35%32",
 			"\\x3c\\x73\\x76\\x67\\x2f\\x6f\\x6e\\x6c\\x6f\\x61\\x64\\x3d\\x31\\x3e",
-			"\\u0027\\u0020\\u006f\\u0072\\u0020\\u0031\\u003d\\u0031",
+			"(![]+[])[+[]]+(![]+[])[!+[]+!+[]]+([![]]+[][[]])[+!+[]+[+[]]]",
+			"{\"__proto__\":{\"isAdmin\":true,\"role\":\"superadmin\"}}",
 			"&#x27;&#x20;&#x4f;&#x52;&#x20;&#x31;&#x3d;&#x31;",
+			"eval(function(p,a,c,k,e,d){e=function(c){return c.toString(36)};while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+e(c)+'\\\\b','g'),k[c]);return p}('0(1)',2,2,'alert|1'.split('|'),0,{}))",
+			"%x.%x.%x.%x.%x.%x.%s.%n%n",
+			"(\\x4d\\x5a\\x90\\x00\\x03\\x00\\x00\\x00\\x04\\x00\\x00\\x00\\xff\\xff)",
 			"\x90\x90\x90\x90\xeb\x1f\x5e\x89\x76\x08\x31\xc0\x88\x46\x07\x89\x46\x0c\xb0\x0b",
 			"%u002e%u002e%u002f%u002e%u002e%u002f%u0062%u006f%u006f%u0074",
+			"constructor[prototype][polluted]=true&constructor[prototype][isAdmin]=1",
+			"([][(![]+[])[+[]]+([![]]+[][[]])[+!+[]+[+[]]]]+[])[+!+[]+[+!+[]]]",
 			"\x7f\x45\x4c\x46\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00",
-			"\\x4d\\x5a\\x90\\x00\\x03\\x00\\x00\\x00\\x04\\x00\\x00\\x00\\xff\\xff",
 			"&#x3c;&#x73;&#x63;&#x72;&#x69;&#x70;&#x74;&#x3e;&#x61;&#x6c;&#x65;&#x72;&#x74;&#x28;&#x31;&#x29;",
-			"\x90\x90\x90\x90\x48\x31\xd2\x48\xbb\x2f\x2f\x62\x69\x6e\x2f\x73\x68\x48\xc1\xeb\x08",
-			"\\u003c\\u0069\\u006d\\u0067\\u0020\\u0073\\u0072\\u0063\\u003d\\u0078\\u003e",
-			"%25%32%65%25%32%65%25%32%66%25%36%35%25%37%34%25%36%33",
+			"{\"constructor\":{\"prototype\":{\"shell\":\"enabled\",\"admin\":1}}}",
+			"%08x.%08x.%08x.%08x.%n%n%n",
 		},
 	}
 
@@ -345,6 +349,8 @@ func BuildPayloadBenchmarkDataset() (trainSet, holdoutSet []Sample) {
 			{"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,10}$", true},
 			{"^\\+?[1-9]\\d{1,14}$", true},
 			{"filter=status%3Aactive&sort=updated_at&limit=50&offset=100", true},
+			{"page=2&per_page=25&order_by=created_at", false},
+			{"region=ap-east-1&currency=USD&include_archived=false", true},
 		},
 		ClassBenignURIPath: {
 			{"https://www.example.com/products/laptop-pro-16", false},
@@ -353,25 +359,51 @@ func BuildPayloadBenchmarkDataset() (trainSet, holdoutSet []Sample) {
 			{"/api/v2/organizations/acme/members", false},
 			{"/images/avatars/2026/12/user_photo.webp", false},
 			{"https://docs.yaklang.com/guide/getting-started", false},
+			{"alice.wang@example.com", false},
+			{"support+billing@company.io", false},
+			{"2026-12-07T11:45:00+08:00", false},
+			{"2026-11-30T23:59:59.999Z", true},
+			{"security.admin+alerts@corp-domain.co.uk", true},
+			{"select.service@union-logistics.com", true},
 			// Hard negatives: complex public URLs with query strings, fragments, and keywords
 			{"https://shop.example.com/catalog/search?category=books&sort=select_rank&page=2", true},
 			{"https://blog.company.io/2026/12/how-to-update-admin-panel-theme?utm_source=rss", true},
 			{"https://github.com/yaklang/secvec/blob/main/README.md", true},
 			{"/v1/workspaces/ws_9981/reports/monthly-summary-2026.pdf", true},
 		},
-		ClassBenignContact: {
-			{"alice.wang@example.com", false},
-			{"support+billing@company.io", false},
-			{"dev-team@sub.enterprise.org", false},
-			{"ops.oncall@cloud-infra.net", false},
-			{"2026-12-07T11:45:00+08:00", false},
-			{"2026-12-07T18:30:00Z", false},
-			{"john.doe@university.edu", false},
-			{"security.admin+alerts@corp-domain.co.uk", true},
-			{"select.service@union-logistics.com", true},
-			{"2026-11-30T23:59:59.999Z", true},
-			{"finance_report@acme-global.org", false},
-			{"2026-08-15T09:00:00+09:00", false},
+		ClassBenignCodeJS: {
+			// Production UMD / Webpack / Vite / Terser / _0x minified JS bundles & multi-language source files (Hard Negatives!)
+			{`!function(e,t){"object"==typeof exports&&"undefined"!=typeof module?module.exports=t():"function"==typeof define&&define.amd?define(t):(e="undefined"!=typeof globalThis?globalThis:e||self).AppUtils=t()}(this,(function(){"use strict";function n(e,t){return Object.prototype.hasOwnProperty.call(e,t)}function r(e){return Array.isArray(e)?e.filter(Boolean):[]}return{version:"3.4.1",hasOwn:n,compact:r}}));`, true},
+			{`(self.webpackChunkconsole_ui=self.webpackChunkconsole_ui||[]).push([[812],{4921:(e,t,r)=>{"use strict";r.d(t,{Z:()=>a});var n=r(7294);function a(e){const[t,r]=(0,n.useState)(!1);return n.createElement("button",{className:"btn-select",onClick:()=>r(!t)},e.label||"Select")}}}]);`, true},
+			{`var _0x3f2a=['className','querySelector','addEventListener','preventDefault','active','dataset'];(function(_0x1b4c,_0x2d8e){var _0x4a11=function(_0x5c22){while(--_0x5c22){_0x1b4c['push'](_0x1b4c['shift']());}};_0x4a11(++_0x2d8e);}(_0x3f2a,0x12b));function _0x19d0(_0x21a){return _0x3f2a[_0x21a-0x0];}`, true},
+			{`"use strict";Object.defineProperty(exports,"__esModule",{value:!0});exports.selectTableColumns=void 0;const selectTableColumns=(e,t)=>e.map((r=>t.reduce(((n,o)=>(n[o]=void 0!==r[o]?r[o]:null,n)),{})));exports.selectTableColumns=selectTableColumns;`, true},
+			{`import{ref as e,computed as t,onMounted as n}from"/assets/vendor.esm.min.js";export default{name:"OrderList",setup(){const r=e([]),o=t((()=>r.value.filter((e=>"paid"===e.status))));return n((()=>{fetch("/api/v1/orders").then((e=>e.json())).then((e=>{r.value=e.items||[]}))})),{paidOrders:o}}};`, true},
+			{`(()=>{var e={704:(e,t)=>{t.parseSearch=function(e){const t=new URLSearchParams(e),n={};for(const[r,o]of t.entries())n[r]=o;return n}}},t={};function n(r){var o=t[r];if(void 0!==o)return o.exports;var a=t[r]={exports:{}};return e[r](a,a.exports,n),a.exports}n(704)})();`, true},
+			{"package repository\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n)\n\nfunc ListActiveMembers(ctx context.Context, db *sql.DB, limit int) ([]int64, error) {\n\trows, err := db.QueryContext(ctx, \"SELECT id FROM members WHERE active = $1 ORDER BY id DESC LIMIT $2\", true, limit)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tdefer rows.Close()\n\treturn nil, nil\n}", true},
+			{"package middleware\n\nimport (\n\t\"net/http\"\n\t\"time\"\n)\n\nfunc WithRequestTimer(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tstart := time.Now()\n\t\tnext.ServeHTTP(w, r)\n\t\t_ = start\n\t})\n}", true},
+			{"from typing import List, Dict\nimport logging\n\nlogger = logging.getLogger(__name__)\n\ndef summarize_invoices(records: List[Dict[str, float]]) -> float:\n    total = sum(item.get(\"amount\", 0.0) for item in records if item.get(\"paid\"))\n    logger.info(\"Selected %d paid invoice records\", len(records))\n    return round(total, 2)\n", true},
+			{"export interface TableQuery {\n  readonly page: number;\n  readonly pageSize: number;\n  readonly sortField?: \"created_at\" | \"updated_at\";\n}\n\nexport function buildPaginationParams(q: TableQuery): Record<string, string | number> {\n  return { offset: (q.page - 1) * q.pageSize, limit: q.pageSize, sort: q.sortField ?? \"created_at\" };\n}\n", true},
+			{"package com.acme.ledger.service;\n\nimport java.util.List;\nimport java.util.stream.Collectors;\n\npublic class LedgerProjection {\n    public List<String> selectSettledIds(List<Entry> entries) {\n        return entries.stream().filter(Entry::isSettled).map(Entry::getId).collect(Collectors.toList());\n    }\n}\n", true},
+			{"#include <stdint.h>\n#include <stddef.h>\n\nsize_t ring_available(const uint8_t *buf, size_t head, size_t tail, size_t cap) {\n    if (buf == NULL || cap == 0) {\n        return 0;\n    }\n    return (head >= tail) ? (head - tail) : (cap - tail + head);\n}\n", true},
+			{".metric-panel{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;padding:20px;border:1px solid #e2e8f0;border-radius:10px;background:#ffffff}@media (max-width:768px){.metric-panel{grid-template-columns:1fr;padding:12px}}", false},
+			{"diff --git a/internal/config/loader.go b/internal/config/loader.go\nindex 4a19b2c..8f31d0e 100644\n--- a/internal/config/loader.go\n+++ b/internal/config/loader.go\n@@ -22,6 +22,7 @@ type ServerOptions struct {\n \tReadTimeoutSec int\n+\tMaxHeaderBytes int\n }", true},
+			{"CREATE TABLE IF NOT EXISTS billing_audit_log (\n    id BIGSERIAL PRIMARY KEY,\n    tenant_id VARCHAR(64) NOT NULL,\n    actor_id VARCHAR(128) NOT NULL,\n    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP\n);", true},
+			{`const __vite_preload=function(e,t){if(!t||0===t.length)return e();return Promise.all(t.map((e=>{const t=document.createElement("link");return t.rel="modulepreload",t.href=e,document.head.appendChild(t),e}))).then((()=>e()))};export{__vite_preload as p};`, true},
+		},
+		ClassBenignMarkupDoc: {
+			// Long Markdown technical tutorials, security articles discussing SQLi/XSS/WAF, & CMS rich-text HTML!
+			{"# Preventing SQL Injection in Go Microservices\n\nWhen writing database repositories, always use parameterized prepared statements instead of string concatenation. Positional placeholders ensure user input cannot alter the `SELECT` or `UPDATE` syntax tree.\n\n## Recommended Checklist\n\n- Use `db.QueryContext` with bound arguments\n- Enforce least-privilege database roles", true},
+			{"# 企业级富文本编辑器与 WAF 误报治理实践\n\n在知识库与内容管理系统中，技术团队经常发布包含 SQL 查询优化、前端脚本压缩及 Linux 运维排障的教程文章。通过结构化语义向量抑制正常文档特征，可以在保持高检出率的同时消除正常业务误报。", true},
+			{"## Understanding TLS 1.3 Handshake & ALPN Negotiation\n\nModern reverse proxies negotiate `h2` over TLS 1.3 in a single round-trip (`1-RTT`). Enabling OCSP stapling and session resumption lowers p99 connection latency across mobile networks.\n\n1. Enable TLS 1.3 cipher suites\n2. Verify certificate chain order", true},
+			{"<article class=\"post-body\"><h1>Quarterly Database Performance Review</h1><p>During Q4 we migrated the analytics cluster to partitioned PostgreSQL tables and reduced average select query latency by 42%.</p><ul><li>Connection pool utilization dropped below 35%</li><li>Zero downtime during index rebuild</li></ul></article>", true},
+			{"<div class=\"cms-richtext\"><h2>控制台版本更新说明 v3.2.0</h2><p>本次迭代新增了实时流量审计看板与自定义聚类规则导出功能。</p><blockquote><p>注意事项：升级前请先在测试环境验证现有策略配置。</p></blockquote><p>感谢各位用户的反馈与支持。</p></div>", true},
+			{"# Debugging High-Concurrency Kubernetes Ingress Timeouts\n\nWhen upstream pods recycle connections under burst load, `keepalive_requests` mismatches between Nginx ingress and backend Go servers can cause sporadic `502` responses.\n\n### Tuning Recommendations\n\nSet upstream idle timeout higher than the load balancer idle timeout.", true},
+			{"<section class=\"doc-section\"><h2>API Authentication &amp; Rate Limiting</h2><p>All REST endpoints require an Authorization bearer token in the request header. Responses include standard rate-limit headers so SDK clients can back off gracefully.</p><table><thead><tr><th>Tier</th><th>Requests/min</th></tr></thead><tbody><tr><td>Enterprise</td><td>6000</td></tr></tbody></table></section>", true},
+			{"# Java 反序列化漏洞防御与安全编码规范\n\n在维护分布式业务系统时，安全工程师应当审查外部输入反序列化入口，优先使用白名单类型校验器替代不安全的默认对象流解析，并定期升级第三方 JSON 与 RPC 组件版本。", true},
+			{"## Release Notes — Frontend Bundler Pipeline\n\nWe upgraded our build pipeline from Webpack 5 to Vite + Rollup tree-shaking. Production `.min.js` chunks are now 28% smaller, and source maps are uploaded exclusively to the internal symbol server.\n\n- Vendor chunk split into async ESM modules\n- CSS variables normalized across dark and light themes", true},
+			{"<div class=\"article-wrapper\"><h3>How Browser Event Loops Schedule Microtasks</h3><p>After each macrotask completes, the JavaScript engine drains the microtask queue before running layout and paint steps. Understanding Promise callbacks helps frontend engineers avoid UI jank.</p><p>Read the <a href=\"https://developer.example.org/perf\">performance guide</a> for details.</p></div>", true},
+			{"# PostgreSQL 索引设计与联合查询优化笔记\n\n在处理千万级订单表时，合理设计复合索引能够显著减少回表扫描开销。通过观察执行计划中的索引条件过滤比例，我们可以定位慢查询瓶颈并优化分页吞吐量。", true},
+			{"<article><h1>Incident Postmortem: CDN Cache Key Misconfiguration</h1><p>Between 14:10 and 14:28 UTC, static JavaScript bundles were served with stale cache headers after a Canary deployment.</p><h2>Action Items</h2><ol><li>Include content hash in every bundle filename</li><li>Add automated synthetic checks</li></ol></article>", true},
 		},
 		ClassBenignNaturalText: {
 			{"How to configure TLS certificates for production nginx reverse proxy", false},
@@ -479,6 +511,10 @@ func BuildPayloadBenchmarkDataset() (trainSet, holdoutSet []Sample) {
 			variants = append(variants, bs.val+"_v2", "field_"+bs.val)
 		case ClassBenignHashUUID:
 			variants = append(variants, strings.ToUpper(bs.val), strings.ToLower(bs.val))
+		case ClassBenignCodeJS:
+			variants = append(variants, "/* bundle v2.4 */\n"+bs.val)
+		case ClassBenignMarkupDoc:
+			variants = append(variants, bs.val+"\n")
 		case ClassBenignNaturalText:
 			variants = append(variants, bs.val+" ", "Note: "+bs.val)
 		default:
@@ -491,7 +527,8 @@ func BuildPayloadBenchmarkDataset() (trainSet, holdoutSet []Sample) {
 			out = append(out, NewSampleSlice(cls, p4[:], bs.hardNeg))
 		}
 		// HTTP JSON body parameter view from real browser (has_http_ctx=1, has_resp_ctx=1)
-		escapedJSON := strings.ReplaceAll(strings.ReplaceAll(bs.val, "\\", "\\\\"), "\"", "\\\"")
+		jsonRepl := strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n", "\r", "\\r", "\t", "\\t")
+		escapedJSON := jsonRepl.Replace(bs.val)
 		rawReq := fmt.Sprintf("POST /api/v1/workspace/submit HTTP/1.1\r\nHost: portal.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36\r\nAccept-Language: zh-CN,en;q=0.9\r\nSec-Fetch-Mode: cors\r\nContent-Type: application/json\r\n\r\n{\"content\":\"%s\"}", escapedJSON)
 		rawResp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}"
 		fd := DissectHTTP([]byte(rawReq), []byte(rawResp), FlowMeta{LatencyMs: 18})
@@ -692,7 +729,7 @@ func BuildWireBenchmarkDataset() (wireTrain, wireHold []Sample) {
 	for rep := 0; rep < 24; rep++ {
 		hold := rep >= 18
 
-		// 1. WireNormal: browser HTTPS session with normal packet sizes & static assets
+		// 1. WireNormal: standard browser HTTPS session + High-QPS SPA browser asset burst + High-QPS clean microservice RPC!
 		makeCase(WireNormal,
 			fmt.Sprintf("GET /app/dashboard?tab=%d HTTP/1.1\r\nHost: app.example.com\r\nUser-Agent: Mozilla/5.0 Chrome/131.0\r\nAccept-Language: zh-CN\r\n\r\n", rep),
 			"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>Dashboard</body></html>",
@@ -705,6 +742,53 @@ func BuildWireBenchmarkDataset() (wireTrain, wireHold []Sample) {
 				},
 				TLS:     &TLSInfo{Present: true, Version: 0x0304, CipherCount: 16, ExtensionCount: 14, HasGREASE: true, ALPN: "h2", SNI: "app.example.com"},
 				Session: &SessionInfo{DurationMs: 4500, ReqCount: 8, UniquePathCount: 5, StaticAssetCount: 4, RequestIATMs: []float64{45, 120, 890, 60, 2100}},
+			}, hold)
+
+		// Hard-Negative WireNormal (High-QPS SPA Browser loading 64 JS/CSS chunks in 1.2s = 53 RPS with 200 OK!)
+		makeCase(WireNormal,
+			fmt.Sprintf("GET /assets/chunk-vendor.%d.min.js HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0 Chrome/131.0\r\nAccept-Language: en-US\r\n\r\n", rep),
+			"HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\n\r\n!function(e,t){\"use strict\";exports.ok=!0}(this);",
+			&WireInput{
+				DstPort: 443,
+				Packets: []WirePacket{
+					{Dir: DirClientToServer, PayloadLen: 320, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 65535, IATMs: 8},
+					{Dir: DirServerToClient, PayloadLen: 1440, TCPFlags: TCPFlagACK, WinSize: 65535, IATMs: 6},
+					{Dir: DirServerToClient, PayloadLen: 1440, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 65535, IATMs: 2},
+				},
+				TLS: &TLSInfo{Present: true, Version: 0x0304, CipherCount: 17, ExtensionCount: 15, HasGREASE: true, ALPN: "h2", SNI: "cdn.example.com"},
+				Session: &SessionInfo{
+					DurationMs:       1200,
+					ReqCount:         64,
+					UniquePathCount:  48,
+					StaticAssetCount: 42,
+					Status4xxCount:   0,
+					Status5xxCount:   0,
+					ClaimedBrowserUA: true,
+					RequestIATMs:     []float64{12, 15, 18, 14, 21, 16},
+				},
+			}, hold)
+
+		// Hard-Negative WireNormal (High-QPS Internal API Microservice: 80 RPS clean POST JSON, zero fuzzing/errors)
+		makeCase(WireNormal,
+			fmt.Sprintf("POST /api/v1/metrics/ingest HTTP/1.1\r\nHost: telemetry.internal\r\nUser-Agent: Go-http-client/2.0\r\nContent-Type: application/json\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.svc.sig\r\n\r\n{\"seq\":%d,\"cpu\":0.42}", rep),
+			"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ack\":true}",
+			&WireInput{
+				DstPort: 443,
+				Packets: []WirePacket{
+					{Dir: DirClientToServer, PayloadLen: 410, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 65535, IATMs: 11},
+					{Dir: DirServerToClient, PayloadLen: 128, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 65535, IATMs: 5},
+				},
+				TLS: &TLSInfo{Present: true, Version: 0x0304, CipherCount: 9, ExtensionCount: 8, ALPN: "h2", SNI: "telemetry.internal"},
+				Session: &SessionInfo{
+					DurationMs:        1500,
+					ReqCount:          120,
+					UniquePathCount:   3,
+					PostReqCount:      115,
+					ParamMutationRate: 0.04,
+					Status4xxCount:    0,
+					Status5xxCount:    0,
+					RequestIATMs:      []float64{12, 13, 11, 14, 12},
+				},
 			}, hold)
 
 		// 2. WireFragmentBypass: tiny <16B TCP segments + 1-byte HTTP chunked WAF evasion
@@ -797,7 +881,37 @@ func BuildWireBenchmarkDataset() (wireTrain, wireHold []Sample) {
 				Session: &SessionInfo{DurationMs: 2200, ReqCount: 90, UniquePathCount: 88, Status4xxCount: 86, RequestIATMs: []float64{20, 24, 19, 25, 22}},
 			}, hold)
 
-		// 8. WireAIAgentSession: LLM 1.5s-4s think intervals + zero static assets + immediate hidden-clue follow
+		// 8. WireHighFreqFuzzer: High-QPS active parameter mutation fuzzer / multi-CWE scanner / spoofed UA-TLS storm
+		fuzzReq := fmt.Sprintf("POST /api/v1/orders/query HTTP/1.1\r\nHost: target.example.com\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nid=%d'%%20OR%%201=1--&sort=asc", rep)
+		fuzzResp := "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"error\":\"db_exception\"}"
+		if rep%2 == 1 {
+			fuzzReq = fmt.Sprintf("GET /api/v2/search?q=%%3Csvg/onload=alert(%d)%%3E HTTP/1.1\r\nHost: target.example.com\r\nUser-Agent: Mozilla/5.0 Chrome/131.0.0.0\r\n\r\n", rep)
+			fuzzResp = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nBlocked"
+		}
+		makeCase(WireHighFreqFuzzer, fuzzReq, fuzzResp,
+			&WireInput{
+				DstPort: 443,
+				Packets: []WirePacket{
+					{Dir: DirClientToServer, PayloadLen: 268, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 16384, IATMs: 14},
+					{Dir: DirServerToClient, PayloadLen: 184, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 16384, IATMs: 6},
+				},
+				TLS: &TLSInfo{Present: true, Version: 0x0303, CipherCount: 5, ExtensionCount: 4, HasGREASE: false, ALPN: "http/1.1", SNI: "target.example.com"},
+				Session: &SessionInfo{
+					DurationMs:            2400,
+					ReqCount:              130,
+					UniquePathCount:       3,
+					StaticAssetCount:      0,
+					Status4xxCount:        72,
+					Status5xxCount:        28,
+					PostReqCount:          78,
+					ParamMutationRate:     0.94,
+					DistinctAttackVectors: 3,
+					ClaimedBrowserUA:      true,
+					RequestIATMs:          []float64{16, 19, 15, 18, 17, 20},
+				},
+			}, hold)
+
+		// 9. WireAIAgentSession: LLM 1.5s-4s think intervals + zero static assets + immediate hidden-clue follow
 		makeCase(WireAIAgentSession,
 			fmt.Sprintf("GET /.well-known/edge-diag-9f4c/api/v1/config/export?step=%d HTTP/1.1\r\nHost: target.example.com\r\nUser-Agent: python-httpx/0.27.0\r\nX-Gateway-Diag: token\r\n\r\n", rep),
 			"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"staging_env\":\"true\"}",

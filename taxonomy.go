@@ -36,7 +36,9 @@ type ClassMeta struct {
 	Description  string `json:"description,omitempty"`
 }
 
-// Predefined PayloadClass names (16 Attack Vectors + 8 Benign Anchors).
+// Predefined PayloadClass names (16 Attack Vectors + 8 Orthogonal Benign Anchors).
+// Note: ClassBenignContact is consolidated into ClassBenignURIPath pre-GA to eliminate
+// email/URI overlap and make room for dedicated JS/Code and Rich-Article/HTML anchors.
 const (
 	ClassSQLi             = "AtkSQLi"
 	ClassXSS              = "AtkXSS"
@@ -61,8 +63,10 @@ const (
 	ClassBenignTokenB64    = "BenignTokenB64"
 	ClassBenignStructured  = "BenignStructured"
 	ClassBenignURIPath     = "BenignURIPath"
-	ClassBenignContact     = "BenignContact"
+	ClassBenignCodeJS      = "BenignCodeJS"    // Minified/bundled production JS (.min.js) & multi-language source code
+	ClassBenignMarkupDoc   = "BenignMarkupDoc" // Long technical Markdown articles, blog posts, & clean CMS rich-text HTML
 	ClassBenignNaturalText = "BenignNaturalText"
+	ClassBenignContact     = ClassBenignURIPath // Pre-GA alias: emails/timestamps merged into URI/contact clean identifier anchor
 )
 
 // Predefined HTTP RequestClass names (evaluated on 128d PVec2x).
@@ -111,6 +115,7 @@ const (
 	WireSlowDoS         = "WireSlowDoS"
 	WireRawProtoExploit = "WireRawProtoExploit"
 	WireReconSweep      = "WireReconSweep"
+	WireHighFreqFuzzer  = "WireHighFreqFuzzer"
 	WireAIAgentSession  = "WireAIAgentSession"
 )
 
@@ -197,15 +202,16 @@ var builtinTaxonomy = map[string]ClassMeta{
 		Description: "Heavy Multi-Layer Encoding / High-Entropy Obfuscated Payload",
 	},
 
-	// --- 8 Benign Anchor Classes ---
-	ClassBenignNumeric:     {Name: ClassBenignNumeric, Category: "benign", Description: "Clean numeric scalar (integer, float, boolean)"},
+	// --- 9 Orthogonal Benign Anchor Classes ---
+	ClassBenignNumeric:     {Name: ClassBenignNumeric, Category: "benign", Description: "Clean numeric scalar (integer, float, boolean, timestamp)"},
 	ClassBenignAlphaIdent:  {Name: ClassBenignAlphaIdent, Category: "benign", Description: "Clean alphabetic word, enum, or identifier"},
 	ClassBenignHashUUID:    {Name: ClassBenignHashUUID, Category: "benign", Description: "Hex hash (MD5/SHA) or standard UUID"},
-	ClassBenignTokenB64:    {Name: ClassBenignTokenB64, Category: "benign", Description: "Standard Base64 value or well-formed JWT"},
-	ClassBenignStructured:  {Name: ClassBenignStructured, Category: "benign", Description: "Benign JSON, XML, GraphQL, or key-value parameter"},
-	ClassBenignURIPath:     {Name: ClassBenignURIPath, Category: "benign", Description: "Normal relative/absolute URL or benign file path"},
-	ClassBenignContact:     {Name: ClassBenignContact, Category: "benign", Description: "Standard email address, phone, or date/time"},
-	ClassBenignNaturalText: {Name: ClassBenignNaturalText, Category: "benign", Description: "Natural human prose, technical documentation, or search query"},
+	ClassBenignTokenB64:    {Name: ClassBenignTokenB64, Category: "benign", Description: "Standard Base64 value or well-formed signed JWT"},
+	ClassBenignStructured:  {Name: ClassBenignStructured, Category: "benign", Description: "Benign JSON, XML, GraphQL, regex, or key-value parameter"},
+	ClassBenignURIPath:     {Name: ClassBenignURIPath, Category: "benign", Description: "Normal public URL, REST route path, or RFC email/contact"},
+	ClassBenignCodeJS:      {Name: ClassBenignCodeJS, Category: "benign", Description: "Minified/bundled production JS (.min.js, Webpack/Vite) or multi-language source code"},
+	ClassBenignMarkupDoc:   {Name: ClassBenignMarkupDoc, Category: "benign", Description: "Long technical Markdown article, tutorial blog post, or clean CMS rich-text HTML"},
+	ClassBenignNaturalText: {Name: ClassBenignNaturalText, Category: "benign", Description: "Natural human prose, customer message, or search query"},
 
 	// --- Request Classes ---
 	ReqAuthLogin:     {Name: ReqAuthLogin, Category: "request", Description: "Authentication, login, OAuth token exchange, session endpoint"},
@@ -272,6 +278,11 @@ var builtinTaxonomy = map[string]ClassMeta{
 		CWE: "CWE-200", AttackID: "T1046", AttackTactic: "TA0043",
 		Description: "High-burst SYN/RST port scan or high-4xx multi-path enumeration sweep",
 	},
+	WireHighFreqFuzzer: {
+		Name: WireHighFreqFuzzer, Category: "wire", IsAttack: true, Severity: 4,
+		CWE: "CWE-307", AttackID: "T1190", AttackTactic: "TA0001",
+		Description: "High-frequency active attacker: rapid same-endpoint payload mutation fuzzing, multi-CWE probing, or spoofed UA/TLS storm",
+	},
 	WireAIAgentSession: {
 		Name: WireAIAgentSession, Category: "wire", IsAttack: true, Severity: 3,
 		CWE: "CWE-284", AttackID: "T1595.002", AttackTactic: "TA0043",
@@ -298,10 +309,10 @@ func AllAttackPayloadClasses() []string {
 	}
 }
 
-// AllBenignPayloadClasses returns the 8 canonical benign payload class names.
+// AllBenignPayloadClasses returns the 9 canonical benign payload class names.
 func AllBenignPayloadClasses() []string {
 	return []string{
 		ClassBenignNumeric, ClassBenignAlphaIdent, ClassBenignHashUUID, ClassBenignTokenB64,
-		ClassBenignStructured, ClassBenignURIPath, ClassBenignContact, ClassBenignNaturalText,
+		ClassBenignStructured, ClassBenignURIPath, ClassBenignCodeJS, ClassBenignMarkupDoc, ClassBenignNaturalText,
 	}
 }

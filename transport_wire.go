@@ -55,17 +55,23 @@ type DNSInfo struct {
 	AnswerBytes int    // Total answer payload size
 }
 
-// SessionInfo captures multi-request session / source-IP behavior over a sliding window.
+// SessionInfo captures multi-request session / source-IP behavior over a sliding window
+// for real-time WAF & NDR attacker identification ("Who is attacking?").
 type SessionInfo struct {
-	DurationMs         float64   // Total connection or session observation window (ms)
-	ReqCount           int       // Total requests observed in window
-	UniquePathCount    int       // Distinct normalized paths requested
-	Status4xxCount     int       // Count of 400/401/403/404 responses
-	AuthFailStreak     int       // Consecutive authentication failures
-	StaticAssetCount   int       // Count of static asset (.js/.css/.png) requests
-	IncompleteHeaders  bool      // True if connection held open without completing HTTP headers
-	RequestIATMs       []float64 // Optional inter-request intervals (ms) across session
-	FollowedHiddenClue bool      // True if client requested a path/header token revealed only in prior response
+	DurationMs            float64   // Total connection or session observation window (ms)
+	ReqCount              int       // Total requests observed in window
+	UniquePathCount       int       // Distinct normalized paths requested
+	Status4xxCount        int       // Count of 400/401/403/404/405/429 responses
+	Status5xxCount        int       // Count of 500..599 server error responses
+	PostReqCount          int       // Count of state-mutating POST/PUT/DELETE requests
+	AuthFailStreak        int       // Consecutive authentication failures
+	StaticAssetCount      int       // Count of static asset (.js/.css/.png) requests
+	ParamMutationRate     float32   // [0..1] Rate of distinct high-entropy/symbol payload mutations on same endpoint (Fuzzing)
+	DistinctAttackVectors int       // Number of distinct CWE/attack primitive families triggered by this source
+	ClaimedBrowserUA      bool      // True if HTTP User-Agent claims interactive browser (Mozilla/Chrome/Safari)
+	IncompleteHeaders     bool      // True if connection held open without completing HTTP headers
+	RequestIATMs          []float64 // Optional inter-request intervals (ms) across session
+	FollowedHiddenClue    bool      // True if client requested a path/header token revealed only in prior response
 }
 
 // WireInput provides L4 transport, packet sequence, TLS, DNS, session timing, and raw L4 stream bytes
@@ -394,7 +400,10 @@ func populateTransport64(w *WireInput, p2x PVec2x, p4 *PVec4x) {
 		scoreRawWireProtocols(w.RawPayload, w.DstPort, p2x[Dim2xHasHTTPCtx] > 0.5, p4)
 	}
 
-	// ==================== 5. Grey-box Packet Rhythm [176..191] ====================
+	// ==================== 5. Real-Time WAF/NDR High-Frequency Attacker Attribution [176..183] ====================
+	scoreHighFreqAttackerAttribution(w, &p2x, p4)
+
+	// ==================== 6. Grey-box Packet Rhythm [184..191] ====================
 	if pktRoleLen > 1 {
 		var pTrans [36]int
 		for i := 1; i < pktRoleLen; i++ {
@@ -428,6 +437,64 @@ func scoreChunkSplitEvasion(raw []byte) float32 {
 		score += 0.40 + float64(tinyChunks)*0.12
 	}
 	return clamp01(score)
+}
+
+func scoreHighFreqAttackerAttribution(w *WireInput, p2x *PVec2x, p4 *PVec4x) {
+	rps := 0.0
+	err5xxRat := 0.0
+	if w.Session != nil {
+		s := w.Session
+		if s.DurationMs > 0 && s.ReqCount > 0 {
+			rps = float64(s.ReqCount) / (s.DurationMs / 1000.0)
+			p4[Dim4xSessQPSLog] = clamp01(math.Log1p(rps) / math.Log1p(500.0))
+		}
+		if s.ReqCount > 0 {
+			err5xxRat = float64(s.Status5xxCount) / float64(s.ReqCount)
+			p4[Dim4xSessPostMutationRat] = clamp01(float64(s.PostReqCount) / float64(s.ReqCount))
+		}
+		fuzz := float64(s.ParamMutationRate)
+		if fuzz == 0 && rps >= 12.0 && s.UniquePathCount <= 3 && p2x[Dim2xHTTPMaxParamAtk] >= 0.35 {
+			fuzz = math.Min(1.0, rps/40.0)
+		}
+		p4[Dim4xSessParamFuzzRate] = clamp01(fuzz)
+		p4[Dim4xSessMultiVectorAtk] = clamp01(float64(s.DistinctAttackVectors) / 3.0)
+
+		// Error storm distinguishes 200-OK SPA static asset bursts (err=0) from high-QPS 4xx/5xx scanning & brute-force
+		errRate := float64(p4[Dim4xSess4xxRatio]) + 1.5*err5xxRat
+		p4[Dim4xSessErrorStorm] = clamp01((rps / 15.0) * errRate)
+
+		claimedBrowser := s.ClaimedBrowserUA || p2x[Dim2xHTTPBrowserUA] >= 0.50
+		if claimedBrowser && (p4[Dim4xTLSAutoToolJA] >= 0.70 || (s.ReqCount >= 12 && s.StaticAssetCount == 0 && p4[Dim4xTLSBrowserJA] == 0)) {
+			p4[Dim4xSessUAJAMismatch] = 0.95
+		}
+	} else if p2x[Dim2xHTTPBrowserUA] >= 0.50 && p4[Dim4xTLSAutoToolJA] >= 0.70 {
+		p4[Dim4xSessUAJAMismatch] = 0.95
+	}
+
+	// NDR outbound / sustained high-entropy exfiltration or encrypted WebShell channel
+	exfil := math.Max(float64(p2x[Dim2xHTTPWebShellInteract]), float64(p2x[Dim2xHTTPRespAmpDump])*float64(p2x[Dim2xHTTPCoupling]))
+	if p4[Dim4xWireMTUFullRatio] >= 0.6 && p4[Dim4xWireRawEntropy] >= 0.6 {
+		exfil = math.Max(exfil, 0.85)
+	}
+	p4[Dim4xSessEgressExfil] = clamp01(exfil)
+
+	// Real-time composite attacker score ("Who is attacking?")
+	l7Hit := math.Max(float64(p2x[Dim2xHTTPMaxParamAtk]), float64(p2x[Dim2xMultiPrimConfirm]))
+	l7Hit = math.Max(l7Hit, math.Max(float64(p2x[Dim2xHTTPWAFBypassHdr]), float64(p2x[Dim2xHTTPCoupling])))
+	hfHit := math.Max(
+		math.Max(float64(p4[Dim4xSessParamFuzzRate]), float64(p4[Dim4xSessMultiVectorAtk])),
+		math.Max(float64(p4[Dim4xSessErrorStorm]), float64(p4[Dim4xSessUAJAMismatch])*0.85),
+	)
+	wireThreat := math.Max(
+		math.Max(float64(p4[Dim4xDNSTunnelLike]), float64(p4[Dim4xIATJitterBeacon])),
+		math.Max(float64(p4[Dim4xWireChunkSplit]), float64(p4[Dim4xSlowlorisScore])),
+	)
+	wireThreat = math.Max(wireThreat, math.Max(float64(p4[Dim4xProtoRedisRESP]), float64(p4[Dim4xProtoJRMPJDWP])))
+	comp := math.Max(math.Max(l7Hit, hfHit), wireThreat)
+	if l7Hit >= 0.45 && hfHit >= 0.45 {
+		comp = math.Min(1.0, comp+0.20)
+	}
+	p4[Dim4xAttackerScore] = clamp01(comp)
 }
 
 func isIPLiteralHost(h string) bool {
