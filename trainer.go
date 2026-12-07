@@ -206,7 +206,7 @@ func Train(samples []Sample, cfg TrainConfig) (*Model, error) {
 		byLabel[s.Label] = append(byLabel[s.Label], s.adaptedVector(D))
 		if _, exists := metaMap[s.Label]; !exists {
 			if s.Meta.Name != "" {
-				metaMap[s.Label] = s.Meta
+				metaMap[s.Label] = EnrichClassMeta(s.Meta)
 			} else {
 				metaMap[s.Label] = LookupClassMeta(s.Label)
 			}

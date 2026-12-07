@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"strings"
 )
 
 var (
@@ -86,18 +87,54 @@ type ClassScore struct {
 	Meta       ClassMeta `json:"meta"`
 }
 
+// ATTACKReport is an on-demand MITRE ATT&CK + CWE tactical breakdown and remediation card.
+// Generated lazily via Prediction.GenerateATTACK() or Prediction.EnrichATTACK() so high-QPS
+// CWE + confidence hot paths incur zero allocation and zero lookup overhead.
+type ATTACKReport struct {
+	CWE              string  `json:"cwe,omitempty"`
+	CWENameCN        string  `json:"cwe_name_cn,omitempty"`
+	TechniqueID      string  `json:"technique_id,omitempty"`
+	TechniqueName    string  `json:"technique_name,omitempty"`
+	TechniqueCN      string  `json:"technique_cn,omitempty"`
+	TacticID         string  `json:"tactic_id,omitempty"`
+	TacticName       string  `json:"tactic_name,omitempty"`
+	TacticCN         string  `json:"tactic_cn,omitempty"`
+	KillChainPhaseCN string  `json:"kill_chain_phase_cn,omitempty"`
+	Severity         uint8   `json:"severity"`
+	SeverityCN       string  `json:"severity_cn"`
+	ProbabilityPct   float32 `json:"probability_pct"`
+	CredibilityPct   float32 `json:"credibility_pct"`
+	Tier             string  `json:"tier"`
+	AttackMethodCN   string  `json:"attack_method_cn,omitempty"`
+	DirectReadingCN  string  `json:"direct_reading_cn"`
+	EvidenceCN       string  `json:"evidence_cn,omitempty"`
+	MitigationCN     string  `json:"mitigation_cn,omitempty"`
+}
+
 // Prediction is the explainable verdict returned when judging a vector against a Model.
+// Fast-path methods (PredictFast*) populate CWE, AttackID, CNName, CNDescription, Confidence,
+// Credibility, and Tier with zero heap allocations; rich paths additionally fill TopK,
+// TopDrivers, and ExplanationCN. Detailed ATT&CK intelligence is generated lazily via EnrichATTACK().
 type Prediction struct {
 	Label           string           `json:"label"`
-	Meta            ClassMeta        `json:"meta"`
-	Confidence      float32          `json:"confidence"`
-	AttackProb      float32          `json:"attack_prob"` // Total probability mass on IsAttack classes
+	CNName          string           `json:"cn_name,omitempty"`        // 中文类别/攻击短名，如 "SQL 注入"
+	CWE             string           `json:"cwe,omitempty"`            // 命中攻击时的 CWE 编号，如 "CWE-89"
+	AttackID        string           `json:"attack_id,omitempty"`      // 命中攻击时的 MITRE ATT&CK 技术编号，如 "T1190"
+	AttackTactic    string           `json:"attack_tactic,omitempty"`  // 命中攻击时的 MITRE ATT&CK 战术编号，如 "TA0001"
+	CNDescription   string           `json:"cn_description,omitempty"` // 攻击方式或流量形态的中文描述
+	ExplanationCN   string           `json:"explanation_cn,omitempty"` // 中文概率直读与白盒触发特征解释
+	Confidence      float32          `json:"confidence"`               // 分类置信度 [0..1]
+	Credibility     float32          `json:"credibility"`              // 误报校准后的真实告警可信度 [0..1]
+	Tier            string           `json:"tier"`                     // 分诊可信度等级: T0_Benign .. T4_Critical
+	AttackProb      float32          `json:"attack_prob"`              // Total probability mass on IsAttack classes
 	ProtoSimilarity float32          `json:"proto_similarity"`
 	EvaluatedDim    int              `json:"evaluated_dim"`
 	IsAttack        bool             `json:"is_attack"`
 	IsOOD           bool             `json:"is_ood"`
-	TopK            []ClassScore     `json:"top_k"`
-	TopDrivers      []DimExplanation `json:"top_drivers"`
+	Meta            ClassMeta        `json:"meta"`
+	TopK            []ClassScore     `json:"top_k,omitempty"`
+	TopDrivers      []DimExplanation `json:"top_drivers,omitempty"`
+	ATTACK          *ATTACKReport    `json:"attack_report,omitempty"` // 按需调用 EnrichATTACK() 填充，默认 nil 零开销
 }
 
 // Calibrated non-blocking triage tiers derived from empirical precision / false-discovery-rate
@@ -149,6 +186,261 @@ func (p Prediction) TriageTier() string {
 	default:
 		return TierLowNoise
 	}
+}
+
+func tierLabelCN(tier string) string {
+	switch tier {
+	case TierCritical:
+		return "极高可信"
+	case TierHigh:
+		return "高可信"
+	case TierReview:
+		return "待复核"
+	case TierLowNoise:
+		return "低置信弱信号"
+	default:
+		return "正常/放行"
+	}
+}
+
+func severityLabelCN(sev uint8, isAttack bool) string {
+	if !isAttack {
+		return "正常 (Benign)"
+	}
+	switch sev {
+	case 4:
+		return "严重 (Critical)"
+	case 3:
+		return "高危 (High)"
+	case 2:
+		return "中危 (Medium)"
+	case 1:
+		return "低危 (Low)"
+	default:
+		return "异常提示 (Info)"
+	}
+}
+
+// BriefCN returns a direct Chinese interpretation focused on CWE + probability percentage + attack method,
+// e.g. "[CWE-89] 94.8% 概率为 SQL 注入（校准可信度 94.8% · T4_Critical 极高可信）：SQL 数据库注入..."
+func (p Prediction) BriefCN() string {
+	cnName := p.CNName
+	cnDesc := p.CNDescription
+	if cnName == "" || cnDesc == "" {
+		em := EnrichClassMeta(ClassMeta{
+			Name:          p.Label,
+			CNName:        p.Meta.CNName,
+			CNDescription: p.Meta.CNDescription,
+			Description:   p.Meta.Description,
+		})
+		if cnName == "" {
+			cnName = em.CNName
+		}
+		if cnDesc == "" {
+			cnDesc = em.CNDescription
+		}
+	}
+	if cnName == "" {
+		cnName = p.Label
+	}
+	if !p.IsAttack {
+		if p.IsOOD {
+			if cnName != "" {
+				return fmt.Sprintf("[OOD 未知分布 · %s] 未命中已知攻击模型（最近邻相似度 %.1f%%，最接近：%s）",
+					TierBenign, p.ProtoSimilarity*100, cnName)
+			}
+			return fmt.Sprintf("[OOD 未知分布 · %s] 未命中已知攻击模型（最近邻相似度 %.1f%%）",
+				TierBenign, p.ProtoSimilarity*100)
+		}
+		base := fmt.Sprintf("[正常 · %s] %.1f%% 概率为 %s（攻击总概率 %.1f%%）",
+			TierBenign, p.Confidence*100, cnName, p.AttackProb*100)
+		if cnDesc != "" {
+			base += "：" + cnDesc
+		}
+		return base
+	}
+	cwe := p.CWE
+	if cwe == "" {
+		cwe = p.Meta.CWE
+	}
+	tag := "[" + p.Label + "] "
+	if cwe != "" {
+		tag = "[" + cwe + "] "
+	}
+	cred := p.Credibility
+	if cred == 0 {
+		cred = p.AlertCredibility()
+	}
+	tier := p.Tier
+	if tier == "" {
+		tier = p.TriageTier()
+	}
+	out := fmt.Sprintf("%s%.1f%% 概率为 %s（校准可信度 %.1f%% · %s %s）",
+		tag, p.Confidence*100, cnName, cred*100, tier, tierLabelCN(tier))
+	if cnDesc != "" {
+		out += "：" + cnDesc
+	}
+	return out
+}
+
+// ExplainCN returns the cached Chinese white-box explanation if present, or synthesizes one on demand.
+func (p Prediction) ExplainCN() string {
+	if p.ExplanationCN != "" {
+		return p.ExplanationCN
+	}
+	return p.buildExplanationCN()
+}
+
+func (p Prediction) buildExplanationCN() string {
+	var b strings.Builder
+	b.Grow(256)
+	b.WriteString(p.BriefCN())
+	if len(p.TopDrivers) > 0 {
+		b.WriteString("；白盒触发依据：")
+		maxD := len(p.TopDrivers)
+		if maxD > 3 {
+			maxD = 3
+		}
+		for i := 0; i < maxD; i++ {
+			if i > 0 {
+				b.WriteString("、")
+			}
+			d := p.TopDrivers[i]
+			name := d.CNName
+			if name == "" {
+				name = d.Name
+			}
+			fmt.Fprintf(&b, "%s(%.2f)", name, d.Value)
+		}
+	}
+	if p.IsAttack {
+		tier := p.Tier
+		if tier == "" {
+			tier = p.TriageTier()
+		}
+		switch tier {
+		case TierCritical:
+			fmt.Fprintf(&b, "；原型相似度 %.1f%%，攻击意图明确且误报率极低，可直接用于高优告警或联动规则阻断。", p.ProtoSimilarity*100)
+		case TierHigh:
+			fmt.Fprintf(&b, "；原型相似度 %.1f%%，位于高可信区间（外部 OOD 精确率约 97.1%%），建议优先核验或告警阻断。", p.ProtoSimilarity*100)
+		case TierReview:
+			fmt.Fprintf(&b, "；原型相似度 %.1f%%，位于待复核灰度区，可能与正常语法存在重叠，建议人工复核或结合精确规则判定。", p.ProtoSimilarity*100)
+		default:
+			fmt.Fprintf(&b, "；原型相似度 %.1f%%、攻击总概率 %.1f%%，存在类间投票分散或碰撞弱信号，仅建议审计落盘或聚类去重。", p.ProtoSimilarity*100, p.AttackProb*100)
+		}
+	} else if p.IsOOD {
+		b.WriteString("；输入偏离已训练分布范围，按非阻断未知分布拒识处理。")
+	} else if p.AttackProb >= 0.15 {
+		fmt.Fprintf(&b, "；白盒上下文/形态抑制生效（原型相似度 %.1f%%），已消除误报风险。", p.ProtoSimilarity*100)
+	} else {
+		fmt.Fprintf(&b, "；原型相似度 %.1f%%，特征与正常样本基线高度吻合。", p.ProtoSimilarity*100)
+	}
+	return b.String()
+}
+
+// GenerateATTACK builds a structured MITRE ATT&CK + CWE tactical breakdown lazily on demand.
+// Zero work is performed unless callers explicitly invoke GenerateATTACK() or EnrichATTACK().
+func (p Prediction) GenerateATTACK() ATTACKReport {
+	cred := p.Credibility
+	if cred == 0 && p.IsAttack && !p.IsOOD {
+		cred = p.AlertCredibility()
+	}
+	tier := p.Tier
+	if tier == "" {
+		tier = p.TriageTier()
+	}
+	cnDesc := p.CNDescription
+	if cnDesc == "" {
+		cnDesc = EnrichClassMeta(ClassMeta{Name: p.Label, CNDescription: p.Meta.CNDescription, Description: p.Meta.Description}).CNDescription
+	}
+	rep := ATTACKReport{
+		Severity:        p.Meta.Severity,
+		SeverityCN:      severityLabelCN(p.Meta.Severity, p.IsAttack),
+		ProbabilityPct:  p.Confidence * 100,
+		CredibilityPct:  cred * 100,
+		Tier:            tier,
+		AttackMethodCN:  cnDesc,
+		DirectReadingCN: p.BriefCN(),
+	}
+	if len(p.TopDrivers) > 0 {
+		var eb strings.Builder
+		maxD := len(p.TopDrivers)
+		if maxD > 4 {
+			maxD = 4
+		}
+		for i := 0; i < maxD; i++ {
+			if i > 0 {
+				eb.WriteString("、")
+			}
+			d := p.TopDrivers[i]
+			name := d.CNName
+			if name == "" {
+				name = d.Name
+			}
+			fmt.Fprintf(&eb, "%s=%.2f", name, d.Value)
+		}
+		fmt.Fprintf(&eb, "（原型相似度 %.1f%%）", p.ProtoSimilarity*100)
+		rep.EvidenceCN = eb.String()
+	} else {
+		rep.EvidenceCN = fmt.Sprintf("原型相似度 %.1f%% / 攻击总概率 %.1f%%", p.ProtoSimilarity*100, p.AttackProb*100)
+	}
+
+	if !p.IsAttack {
+		return rep
+	}
+
+	cwe := p.CWE
+	if cwe == "" {
+		cwe = p.Meta.CWE
+	}
+	techID := p.AttackID
+	if techID == "" {
+		techID = p.Meta.AttackID
+	}
+	tacticID := p.AttackTactic
+	if tacticID == "" {
+		tacticID = p.Meta.AttackTactic
+	}
+
+	rep.CWE = cwe
+	cweNameCN, cweMitCN := LookupCWECN(cwe)
+	rep.CWENameCN = cweNameCN
+
+	tech := LookupATTACKTechnique(techID)
+	rep.TechniqueID = techID
+	rep.TechniqueName = tech.Name
+	rep.TechniqueCN = tech.CNName
+	rep.KillChainPhaseCN = tech.KillChainCN
+
+	tac := LookupATTACKTactic(tacticID)
+	rep.TacticID = tacticID
+	rep.TacticName = tac.Name
+	rep.TacticCN = tac.CNName
+
+	if cweMitCN != "" && tech.DefaultMitigationCN != "" {
+		rep.MitigationCN = cweMitCN + " " + tech.DefaultMitigationCN
+	} else if cweMitCN != "" {
+		rep.MitigationCN = cweMitCN
+	} else {
+		rep.MitigationCN = tech.DefaultMitigationCN
+	}
+	return rep
+}
+
+// EnrichATTACK lazily populates Prediction.ATTACK (and ExplanationCN if unset) on demand and returns it.
+func (p *Prediction) EnrichATTACK() *ATTACKReport {
+	if p == nil {
+		return nil
+	}
+	if p.ATTACK != nil {
+		return p.ATTACK
+	}
+	if p.ExplanationCN == "" {
+		p.ExplanationCN = p.buildExplanationCN()
+	}
+	rep := p.GenerateATTACK()
+	p.ATTACK = &rep
+	return p.ATTACK
 }
 
 // NewEmptyModel creates an empty 64d Model for incremental prototype learning (v1 compatible).
@@ -527,12 +819,38 @@ func (m *Model) Predict4x(rawVec PVec4x) Prediction {
 	return m.PredictSlice(rawVec[:])
 }
 
+// PredictFast judges a 64d PVec with zero heap allocations, populating direct CWE, ATT&CK ID,
+// Chinese name/description, Confidence, Credibility, and Tier while skipping TopK, TopDrivers,
+// ExplanationCN, and lazy ATT&CK enrichment (which can be requested later via BriefCN/EnrichATTACK).
+func (m *Model) PredictFast(rawVec PVec) Prediction {
+	return m.predictSliceCore(rawVec[:], false)
+}
+
+// PredictFast2x judges a 128d PVec2x with zero heap allocations (CWE + confidence direct verdict).
+func (m *Model) PredictFast2x(rawVec PVec2x) Prediction {
+	return m.predictSliceCore(rawVec[:], false)
+}
+
+// PredictFast4x judges a 256d PVec4x with zero heap allocations (CWE + confidence direct verdict).
+func (m *Model) PredictFast4x(rawVec PVec4x) Prediction {
+	return m.predictSliceCore(rawVec[:], false)
+}
+
+// PredictFastSlice judges any 64d, 128d, or 256d slice with zero heap allocations on standard models.
+func (m *Model) PredictFastSlice(rawIn []float32) Prediction {
+	return m.predictSliceCore(rawIn, false)
+}
+
 // PredictSlice judges any 64d, 128d, or 256d vector slice against m with automatic
 // prefix truncation (high-dim vec -> low-dim model) or zero-padded orthogonal upgrade
-// (low-dim vec -> high-dim model), executing serially with minimal stack buffers.
+// (low-dim vec -> high-dim model), returning TopK, white-box TopDrivers, and Chinese explanations.
 func (m *Model) PredictSlice(rawIn []float32) Prediction {
+	return m.predictSliceCore(rawIn, true)
+}
+
+func (m *Model) predictSliceCore(rawIn []float32, withExplain bool) Prediction {
 	if m == nil || len(m.Classes) == 0 || len(rawIn) == 0 {
-		return Prediction{IsOOD: true}
+		return Prediction{IsOOD: true, Tier: TierBenign}
 	}
 	D := m.effectiveDim()
 	var sRaw [DimPVec4x]float32
@@ -971,6 +1289,31 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 		atkMass *= float64(scale)
 	}
 
+	isAttack := winEntry.Meta.IsAttack && !isOOD
+	pred := Prediction{
+		Label:           winEntry.Meta.Name,
+		CNName:          winEntry.Meta.CNName,
+		CNDescription:   winEntry.Meta.CNDescription,
+		Meta:            winEntry.Meta,
+		Confidence:      conf,
+		AttackProb:      clamp01(atkMass),
+		ProtoSimilarity: winSim,
+		EvaluatedDim:    minInt(len(rawIn), D),
+		IsAttack:        isAttack,
+		IsOOD:           isOOD,
+	}
+	if isAttack {
+		pred.CWE = winEntry.Meta.CWE
+		pred.AttackID = winEntry.Meta.AttackID
+		pred.AttackTactic = winEntry.Meta.AttackTactic
+	}
+	pred.Credibility = pred.AlertCredibility()
+	pred.Tier = pred.TriageTier()
+
+	if !withExplain {
+		return pred
+	}
+
 	topN := 3
 	if numC < topN {
 		topN = numC
@@ -992,18 +1335,10 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 		drivers = explainDriversSlice(raw, p.RawMean, m.FeatureWeights, 5)
 	}
 
-	return Prediction{
-		Label:           winEntry.Meta.Name,
-		Meta:            winEntry.Meta,
-		Confidence:      conf,
-		AttackProb:      clamp01(atkMass),
-		ProtoSimilarity: winSim,
-		EvaluatedDim:    minInt(len(rawIn), D),
-		IsAttack:        winEntry.Meta.IsAttack && !isOOD,
-		IsOOD:           isOOD,
-		TopK:            topK,
-		TopDrivers:      drivers,
-	}
+	pred.TopK = topK
+	pred.TopDrivers = drivers
+	pred.ExplanationCN = pred.buildExplanationCN()
+	return pred
 }
 
 func explainDriversSlice(rawVec, protoMean, fw []float32, topK int) []DimExplanation {
@@ -1089,6 +1424,7 @@ func (m *Model) LearnIncrementalSlice(meta ClassMeta, rawVecs [][]float32, maxPr
 			meta.Category = "custom"
 		}
 	}
+	meta = EnrichClassMeta(meta)
 	if maxProtos <= 0 {
 		maxProtos = 3
 	}
@@ -1207,6 +1543,9 @@ func DecodeModel(b []byte) (*Model, error) {
 				m.InputDim = DimPVec
 			}
 		}
+		for i := range m.Classes {
+			m.Classes[i].Meta = EnrichClassMeta(m.Classes[i].Meta)
+		}
 		m.refreshProtoNormCache()
 		return &m, nil
 	}
@@ -1265,7 +1604,7 @@ func writeModelPayloadV2(w io.Writer, m *Model) error {
 	}
 	for i, c := range m.Classes {
 		cw := classWire{
-			Meta:       c.Meta,
+			Meta:       EnrichClassMeta(c.Meta),
 			TrainedMLP: c.TrainedMLP,
 			NumProtos:  len(c.Prototypes),
 			Counts:     make([]int, len(c.Prototypes)),
@@ -1365,7 +1704,7 @@ func readModelPayloadCompat(r io.Reader, m *Model, ver uint16) error {
 	m.Classes = make([]ClassEntry, len(hdr.Classes))
 	for i, cw := range hdr.Classes {
 		ce := ClassEntry{
-			Meta:       cw.Meta,
+			Meta:       EnrichClassMeta(cw.Meta),
 			TrainedMLP: cw.TrainedMLP,
 			Prototypes: make([]Prototype, cw.NumProtos),
 		}

@@ -1,6 +1,7 @@
 package secvec
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -54,12 +55,25 @@ func (s *ModelStage) Name() string {
 }
 
 func (s *ModelStage) EvaluateSlice(rawVec []float32) (Prediction, bool) {
+	return s.evaluateSliceCore(rawVec, true)
+}
+
+func (s *ModelStage) EvaluateSliceFast(rawVec []float32) (Prediction, bool) {
+	return s.evaluateSliceCore(rawVec, false)
+}
+
+func (s *ModelStage) evaluateSliceCore(rawVec []float32, withExplain bool) (Prediction, bool) {
 	if s.Model == nil {
-		return Prediction{IsOOD: true}, false
+		return Prediction{IsOOD: true, Tier: TierBenign}, false
 	}
 	// If this is a higher-tier stage (e.g. 128d or 256d) and rawVec only has 64d, only run if appropriate
 	mDim := s.Model.effectiveDim()
-	pred := s.Model.PredictSlice(rawVec)
+	var pred Prediction
+	if withExplain {
+		pred = s.Model.PredictSlice(rawVec)
+	} else {
+		pred = s.Model.PredictFastSlice(rawVec)
+	}
 
 	scAtk := s.ShortCircuitAtk
 	if scAtk <= 0 {
@@ -105,31 +119,53 @@ type FastScalarGate struct{}
 
 func (FastScalarGate) Name() string { return "fast_scalar_gate" }
 
-func (FastScalarGate) EvaluateSlice(v []float32) (Prediction, bool) {
+func (g FastScalarGate) EvaluateSliceFast(v []float32) (Prediction, bool) {
+	return g.evaluateFast(v, false)
+}
+
+func (g FastScalarGate) EvaluateSlice(v []float32) (Prediction, bool) {
+	return g.evaluateFast(v, true)
+}
+
+func (FastScalarGate) evaluateFast(v []float32, withExplain bool) (Prediction, bool) {
 	if len(v) < DimPVec {
-		return Prediction{IsOOD: true}, false
+		return Prediction{IsOOD: true, Tier: TierBenign}, false
 	}
 	if v[DimNumericPurity] >= 0.99 && v[DimQuoteImbalance] == 0 && v[DimSymbolDensity] == 0 {
 		meta := LookupClassMeta(ClassBenignNumeric)
-		return Prediction{
+		p := Prediction{
 			Label:           meta.Name,
+			CNName:          meta.CNName,
+			CNDescription:   meta.CNDescription,
 			Meta:            meta,
 			Confidence:      0.99,
+			Tier:            TierBenign,
 			ProtoSimilarity: 1.0,
 			EvaluatedDim:    DimPVec,
-		}, true
+		}
+		if withExplain {
+			p.ExplanationCN = "[正常 · T0_Benign] 99.0% 概率为 正常数值标量（纯数字快速门控直通放行）"
+		}
+		return p, true
 	}
 	if v[DimHashLike] >= 0.98 && v[DimSymbolRichness] <= 0.10 && v[DimQuoteImbalance] == 0 {
 		meta := LookupClassMeta(ClassBenignHashUUID)
-		return Prediction{
+		p := Prediction{
 			Label:           meta.Name,
+			CNName:          meta.CNName,
+			CNDescription:   meta.CNDescription,
 			Meta:            meta,
 			Confidence:      0.98,
+			Tier:            TierBenign,
 			ProtoSimilarity: 0.99,
 			EvaluatedDim:    DimPVec,
-		}, true
+		}
+		if withExplain {
+			p.ExplanationCN = "[正常 · T0_Benign] 98.0% 概率为 标准哈希或 UUID（哈希特征快速门控直通放行）"
+		}
+		return p, true
 	}
-	return Prediction{IsOOD: true}, false
+	return Prediction{IsOOD: true, Tier: TierBenign}, false
 }
 
 // Chain executes multiple multi-resolution Stages strictly in series on a single goroutine.
@@ -160,6 +196,17 @@ func (c *Chain) RunPayload(raw []byte) (PVec, ChainVerdict) {
 	return p1, c.RunSlice(p2[:])
 }
 
+// RunPayloadFast executes single-pass PVec2x embedding and zero-allocation fast cascade verdict,
+// returning direct CWE, Chinese name/description, Confidence, Credibility, and Tier without TopK/TopDrivers.
+func (c *Chain) RunPayloadFast(raw []byte) (PVec, Prediction) {
+	p2 := EmbedPayload2x(raw)
+	p1 := p2.ToPVec()
+	if len(c.Stages) == 0 {
+		return p1, Prediction{IsOOD: true, Tier: TierBenign}
+	}
+	return p1, c.RunSliceFast(p2[:])
+}
+
 // RunPayload2x embeds raw payload bytes into PVec2x and runs the serial Chain.
 func (c *Chain) RunPayload2x(raw []byte) (PVec2x, ChainVerdict) {
 	p2 := EmbedPayload2x(raw)
@@ -176,9 +223,61 @@ func (c *Chain) RunVec2x(rawVec PVec2x) ChainVerdict {
 	return c.RunSlice(rawVec[:])
 }
 
+// RunVec2xFast evaluates a 128d PVec2x serially across stages with zero heap allocations.
+func (c *Chain) RunVec2xFast(rawVec PVec2x) Prediction {
+	return c.RunSliceFast(rawVec[:])
+}
+
 // RunVec4x evaluates a 256d PVec4x serially across stages.
 func (c *Chain) RunVec4x(rawVec PVec4x) ChainVerdict {
 	return c.RunSlice(rawVec[:])
+}
+
+// RunSliceFast runs the serial cascade without allocating StageResult slices, TopK, TopDrivers, or ExplanationCN strings.
+func (c *Chain) RunSliceFast(rawVec []float32) Prediction {
+	if len(c.Stages) == 0 {
+		return Prediction{IsOOD: true, Tier: TierBenign}
+	}
+	var best Prediction
+	hasBest := false
+
+	for _, st := range c.Stages {
+		var pred Prediction
+		var wantStop bool
+		switch s := st.(type) {
+		case *ModelStage:
+			pred, wantStop = s.EvaluateSliceFast(rawVec)
+		case FastScalarGate:
+			pred, wantStop = s.EvaluateSliceFast(rawVec)
+		case *FastScalarGate:
+			pred, wantStop = s.EvaluateSliceFast(rawVec)
+		default:
+			cp := make([]float32, len(rawVec))
+			copy(cp, rawVec)
+			pred, wantStop = st.EvaluateSlice(cp)
+		}
+		if pred.Label != "" {
+			if !hasBest || selectCascadeWinner(pred, best) {
+				best = pred
+				hasBest = true
+			}
+		}
+		switch c.Policy {
+		case PolicyStopOnAttack:
+			if pred.IsAttack && (wantStop || pred.Confidence >= 0.52) {
+				return pred
+			}
+		case PolicyCascade:
+			if wantStop {
+				return pred
+			}
+		case PolicyRunAll:
+		}
+	}
+	if hasBest {
+		return best
+	}
+	return Prediction{IsOOD: true, Tier: TierBenign}
 }
 
 // RunSlice evaluates any 64d/128d/256d vector slice across configured stages serially.
@@ -266,11 +365,34 @@ type AttackerProfile struct {
 	IsAttacker     bool     `json:"is_attacker"`
 	Score          float32  `json:"score"`             // [0..1] calibrated WAF+NDR composite attacker score
 	Role           string   `json:"role"`              // Primary threat actor role (Role*)
+	RoleCN         string   `json:"role_cn,omitempty"` // 中文风险主体角色描述
 	PrimaryAttack  string   `json:"primary_attack"`    // Top CWE/Payload/Traffic/Wire threat class
-	HighFrequency  bool     `json:"high_frequency"`    // True when high-QPS fuzzing / error storm / burst scanning is active
-	SpoofedClient  bool     `json:"spoofed_client"`    // True when HTTP User-Agent claims browser while TLS JA3/session behavior is headless
-	ExploitSuccess bool     `json:"exploit_success"`   // True when response confirms command echo, secret/.env leak, SQL stack dump, or WebShell 200
-	Reasons        []string `json:"reasons,omitempty"` // White-box attribution evidence for SOC/WAF blocking
+	CWE            string   `json:"cwe,omitempty"`     // 主威胁关联 CWE 编号
+	AttackID       string   `json:"attack_id,omitempty"`
+	SummaryCN      string   `json:"summary_cn,omitempty"` // 一句话中文攻击源置信度研判摘要
+	HighFrequency  bool     `json:"high_frequency"`       // True when high-QPS fuzzing / error storm / burst scanning is active
+	SpoofedClient  bool     `json:"spoofed_client"`       // True when HTTP User-Agent claims browser while TLS JA3/session behavior is headless
+	ExploitSuccess bool     `json:"exploit_success"`      // True when response confirms command echo, secret/.env leak, SQL stack dump, or WebShell 200
+	Reasons        []string `json:"reasons,omitempty"`    // White-box attribution evidence for SOC/WAF blocking
+}
+
+func roleLabelCN(role string) string {
+	switch role {
+	case RoleWAFExploitActor:
+		return "L7 Web 漏洞利用攻击源"
+	case RoleHighFreqScanner:
+		return "高频目录测绘与参数爆破扫描器"
+	case RoleBruteForceActor:
+		return "凭据暴力破解与撞库攻击源"
+	case RoleWebShellImplant:
+		return "疑似失陷 WebShell / C2 远控节点"
+	case RoleStealthAIAgent:
+		return "自主 AI 渗透智能体探测源"
+	case RoleRawProtoIntruder:
+		return "L4 原生协议利用与分片逃逸源"
+	default:
+		return "正常合法客户端"
+	}
 }
 
 // ParamHit pairs an HTTP parameter slot with its Payload classification verdict.
@@ -365,6 +487,12 @@ func (e *Engine) AnalyzePayload(raw []byte) (PVec, Prediction) {
 	return e.AnalyzePayloadSlice(raw)
 }
 
+// AnalyzePayloadFast embeds and classifies a bare payload through the zero-alloc 64d -> 128d
+// CascadeFunnel fast path, returning direct CWE, Chinese label/description, Confidence, Credibility, and Tier.
+func (e *Engine) AnalyzePayloadFast(raw []byte) (PVec, Prediction) {
+	return e.PayloadChain.RunPayloadFast(raw)
+}
+
 func (e *Engine) AnalyzePayloadSlice(raw []byte) (PVec, Prediction) {
 	v, cv := e.PayloadChain.RunPayload(raw)
 	return v, cv.Final
@@ -426,11 +554,17 @@ func (e *Engine) AnalyzeFullStack(rawReq, rawResp []byte, meta FlowMeta, wire *W
 		} else if hasEval {
 			rep.TopPayload = bestEval
 		} else if len(fd.Params) > 0 {
+			meta := LookupClassMeta(ClassBenignAlphaIdent)
 			rep.TopPayload = Prediction{
-				Label:        ClassBenignAlphaIdent,
-				Meta:         LookupClassMeta(ClassBenignAlphaIdent),
-				Confidence:   0.95,
-				EvaluatedDim: DimPVec2x,
+				Label:           meta.Name,
+				CNName:          meta.CNName,
+				CNDescription:   meta.CNDescription,
+				ExplanationCN:   "[正常 · T0_Benign] 95.0% 概率为 正常字母标识符：" + meta.CNDescription,
+				Meta:            meta,
+				Confidence:      0.95,
+				Tier:            TierBenign,
+				ProtoSimilarity: 0.95,
+				EvaluatedDim:    DimPVec2x,
 			}
 		} else if wire != nil && len(wire.RawPayload) > 0 {
 			_, cv := e.PayloadChain.RunPayload(wire.RawPayload)
@@ -629,7 +763,33 @@ func ProfileAttacker(rep *FlowAnalysisReport) AttackerProfile {
 	prof.IsAttacker = total >= 0.50
 	if !prof.IsAttacker {
 		prof.Role = RoleBenignClient
+		prof.RoleCN = roleLabelCN(RoleBenignClient)
 		prof.PrimaryAttack = ""
+		prof.SummaryCN = fmt.Sprintf("正常合法客户端（风险评分 %.1f%%）", prof.Score*100)
+	} else {
+		prof.RoleCN = roleLabelCN(prof.Role)
+		pm := LookupClassMeta(prof.PrimaryAttack)
+		prof.CWE = pm.CWE
+		prof.AttackID = pm.AttackID
+		cwePrefix := ""
+		if prof.CWE != "" {
+			cwePrefix = "[" + prof.CWE + "] "
+		}
+		atkName := pm.CNName
+		if atkName == "" {
+			atkName = prof.PrimaryAttack
+		}
+		suffix := ""
+		if prof.ExploitSuccess {
+			suffix = "，且响应已确认利用成功闭环"
+		}
+		if atkName != "" {
+			prof.SummaryCN = fmt.Sprintf("%s%.1f%% 风险评分为 %s — 主威胁：%s%s",
+				cwePrefix, prof.Score*100, prof.RoleCN, atkName, suffix)
+		} else {
+			prof.SummaryCN = fmt.Sprintf("%s%.1f%% 风险评分为 %s%s",
+				cwePrefix, prof.Score*100, prof.RoleCN, suffix)
+		}
 	}
 	return prof
 }
