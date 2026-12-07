@@ -684,6 +684,22 @@ func BuildFlowBenchmarkDataset() (reqTrain, reqHold, respTrain, respHold, tfcTra
 		{"GET /search?q=%%3Cscript%%3Ealert(%d)%%3C/script%%3E HTTP/1.1\r\nHost: blog.example.com\r\n" + scanUA + "\r\n", "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nForbidden by WAF", 4, ReqDataQuery, RespAuthDenied, TfcExploitBlocked},
 		{"POST /cgi-bin/diag.php HTTP/1.1\r\nHost: router.example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nUser-Agent: curl/8.4.0\r\n\r\nhost=127.0.0.%d;id;cat+/etc/passwd", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nuid=0(root) gid=0(root) groups=0(root)\nroot:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nsys:x:3:3:sys:/dev:/usr/sbin/nologin\n", 42, ReqAdminControl, RespCmdEcho, TfcExploitSucceeded},
 		{"GET /download?file=../../../../etc/passwd&v=%d HTTP/1.1\r\nHost: cms.example.com\r\nUser-Agent: curl/8.4.0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nroot:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nsshd:x:105:65534::/run/sshd:/usr/sbin/nologin\n", 17, ReqDataQuery, RespCmdEcho, TfcExploitSucceeded},
+
+		// Real application/javascript & text/css static assets (even/odd split pair)
+		{"GET /static/app.bundle.%d.min.js HTTP/1.1\r\nHost: cdn.example.com\r\n" + browserUA + "\r\n", "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\n\r\n!function(e){var t={};e.exports=t}();", 6, ReqStaticAsset, RespNormalPage, TfcNormalUser},
+		{"GET /assets/main.%d.css HTTP/1.1\r\nHost: cdn.example.com\r\n" + browserUA + "\r\n", "HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\n\r\n.app-shell{display:flex;color:#1f2937}", 5, ReqStaticAsset, RespNormalPage, TfcNormalUser},
+
+		// Benign observability / health probes (even/odd split pair)
+		{"GET /metrics?instance=node_%d HTTP/1.1\r\nHost: prom-target.internal\r\nUser-Agent: Prometheus/2.53.0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n# TYPE http_requests_total counter\nhttp_requests_total{code=\"200\"} 1420\n", 8, ReqDataQuery, RespNormalAPI, TfcNormalAPIClient},
+		{"GET /readyz?probe=%d HTTP/1.1\r\nHost: svc.internal\r\nUser-Agent: kube-probe/1.30\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nready\n", 6, ReqDataQuery, RespNormalAPI, TfcNormalAPIClient},
+
+		// Benign OIDC / JWKS discovery endpoints (even/odd split pair)
+		{"GET /.well-known/openid-configuration?v=%d HTTP/1.1\r\nHost: auth.example.com\r\nUser-Agent: okhttp/4.12.0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"issuer\":\"https://auth.example.com\",\"jwks_uri\":\"https://auth.example.com/.well-known/jwks.json\"}", 11, ReqDataQuery, RespNormalAPI, TfcNormalAPIClient},
+		{"GET /.well-known/jwks.json?v=%d HTTP/1.1\r\nHost: auth.example.com\r\nUser-Agent: axios/1.6.8\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\"}]}", 10, ReqDataQuery, RespNormalAPI, TfcNormalAPIClient},
+
+		// JSON-key NoSQLi & Prototype Pollution attacks (even/odd split pair)
+		{"POST /api/v1/users/search?req=%d HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nUser-Agent: curl/8.4.0\r\n\r\n{\"username\":\"admin\",\"role\":{\"$ne\":\"guest\"}}", "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"error\":\"blocked_by_waf\"}", 4, ReqDataQuery, RespAuthDenied, TfcExploitBlocked},
+		{"POST /api/v1/profile/merge?req=%d HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nUser-Agent: python-requests/2.31.0\r\n\r\n{\"__proto__\":{\"isAdmin\":true}}", "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"error\":\"blocked_payload\"}", 5, ReqDataQuery, RespAuthDenied, TfcExploitBlocked},
 	}
 
 	// Each pair of templates per category has 1st in Train and 2nd in Holdout (or split by seed index)
@@ -788,6 +804,79 @@ func BuildWireBenchmarkDataset() (wireTrain, wireHold []Sample) {
 					Status4xxCount:    0,
 					Status5xxCount:    0,
 					RequestIATMs:      []float64{12, 13, 11, 14, 12},
+				},
+			}, hold)
+
+		// Hard-Negative WireNormal (Periodic Kubernetes /healthz probe every 5s: regular IAT, clean 200 OK!)
+		hzPort := uint16(8080)
+		var hzTLS *TLSInfo
+		if rep%2 == 1 {
+			hzPort = 443
+			hzTLS = &TLSInfo{Present: true, Version: 0x0304, CipherCount: 6, ExtensionCount: 5, SNI: "web-pod.internal", SelfSignedOrBad: true}
+		}
+		makeCase(WireNormal,
+			fmt.Sprintf("GET /healthz?check=%d HTTP/1.1\r\nHost: web-pod.internal\r\nUser-Agent: kube-probe/1.30\r\nAccept: */*\r\n\r\n", rep),
+			"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nok",
+			&WireInput{
+				DstPort: hzPort,
+				Packets: []WirePacket{
+					{Dir: DirClientToServer, PayloadLen: 112, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 65535, IATMs: 5},
+					{Dir: DirServerToClient, PayloadLen: 64, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 65535, IATMs: 2},
+				},
+				TLS: hzTLS,
+				Session: &SessionInfo{
+					DurationMs:      30000,
+					ReqCount:        6,
+					UniquePathCount: 1,
+					Status4xxCount:  0,
+					Status5xxCount:  0,
+					RequestIATMs:    []float64{5000, 5000, 5000, 5000, 5000},
+				},
+			}, hold)
+
+		// Hard-Negative WireNormal (Clean API microservice hitting upstream 503 outage: 5xx burst without fuzzing/4xx)
+		outageReq := fmt.Sprintf("GET /api/v1/orders/summary?tenant=%d HTTP/1.1\r\nHost: orders.internal\r\nUser-Agent: Go-http-client/2.0\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.svc.sig\r\n\r\n", rep)
+		postCount := 0
+		if rep%2 == 1 {
+			outageReq = fmt.Sprintf("POST /api/v1/orders HTTP/1.1\r\nHost: orders.internal\r\nUser-Agent: Go-http-client/2.0\r\nContent-Type: application/json\r\n\r\n{\"order_id\":%d,\"amount\":99}", 12000+rep)
+			postCount = 75
+		}
+		makeCase(WireNormal,
+			outageReq,
+			"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{\"error\":\"upstream_timeout\"}",
+			&WireInput{
+				DstPort: 443,
+				Packets: []WirePacket{
+					{Dir: DirClientToServer, PayloadLen: 240, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 65535, IATMs: 14},
+					{Dir: DirServerToClient, PayloadLen: 150, TCPFlags: TCPFlagPSH | TCPFlagACK, WinSize: 65535, IATMs: 22},
+				},
+				TLS: &TLSInfo{Present: true, Version: 0x0304, CipherCount: 10, ExtensionCount: 9, ALPN: "h2", SNI: "orders.internal"},
+				Session: &SessionInfo{
+					DurationMs:            2500,
+					ReqCount:              80,
+					UniquePathCount:       2,
+					PostReqCount:          postCount,
+					ParamMutationRate:     0.02,
+					DistinctAttackVectors: 0,
+					Status4xxCount:        0,
+					Status5xxCount:        60,
+					RequestIATMs:          []float64{30, 32, 28, 35, 31},
+				},
+			}, hold)
+
+		// Hard-Negative WireNormal (Cloudflare/CloudFront CDN DNS A query with hashed edge subdomain)
+		makeCase(WireNormal, "", "",
+			&WireInput{
+				IsUDP:   true,
+				DstPort: 53,
+				Packets: []WirePacket{
+					{Dir: DirClientToServer, PayloadLen: 68, IATMs: 25},
+					{Dir: DirServerToClient, PayloadLen: 84, IATMs: 9},
+				},
+				DNS: &DNSInfo{
+					QName:       fmt.Sprintf("a8f91c002b44e5d6789%02d.cloudfront.net", rep),
+					QType:       "A",
+					AnswerBytes: 64,
 				},
 			}, hold)
 

@@ -146,18 +146,11 @@ func Upgrade2xWithWire(p2x PVec2x, wire *WireInput, rawSeed []byte) PVec4x {
 	var seedBuf [1024]byte
 	seedLen := 0
 	if len(rawSeed) > 0 {
-		n := len(rawSeed)
-		if n > 640 {
-			n = 640
-		}
-		copy(seedBuf[:n], rawSeed[:n])
-		seedLen += n
+		seedLen += appendCompactWireSeed(seedBuf[seedLen:], rawSeed, 640)
 	}
 	if wire != nil {
 		if len(wire.RawPayload) > 0 && seedLen < 960 {
-			take := minInt(len(wire.RawPayload), 960-seedLen)
-			copy(seedBuf[seedLen:seedLen+take], wire.RawPayload[:take])
-			seedLen += take
+			seedLen += appendCompactWireSeed(seedBuf[seedLen:], wire.RawPayload, 960-seedLen)
 		}
 		if wire.TLS != nil && wire.TLS.SNI != "" && seedLen+len(wire.TLS.SNI) < 1020 {
 			copy(seedBuf[seedLen:], wire.TLS.SNI)
@@ -170,6 +163,73 @@ func Upgrade2xWithWire(p2x PVec2x, wire *WireInput, rawSeed []byte) PVec4x {
 	}
 	fillWideMultiScaleSketch(seedBuf[:seedLen], p4[Dim4xWideSketchStart:Dim4xWideSketchStart+Dim4xWideSketchCount])
 	return p4
+}
+
+func appendCompactWireSeed(dst, src []byte, budget int) int {
+	if budget <= 0 || len(src) == 0 || len(dst) == 0 {
+		return 0
+	}
+	if budget > len(dst) {
+		budget = len(dst)
+	}
+	writeUnesc := func(d, s []byte) (written, consumed int) {
+		for consumed < len(s) && written < len(d) {
+			if s[consumed] == '%' && consumed+2 < len(s) {
+				if hi, ok1 := hexValByte(s[consumed+1]); ok1 {
+					if lo, ok2 := hexValByte(s[consumed+2]); ok2 {
+						d[written] = (hi << 4) | lo
+						written++
+						consumed += 3
+						continue
+					}
+				}
+			}
+			d[written] = s[consumed]
+			written++
+			consumed++
+		}
+		return written, consumed
+	}
+	if len(src) <= budget {
+		w, _ := writeUnesc(dst[:budget], src)
+		return w
+	}
+	headB := budget / 2
+	midB := budget / 4
+	tailB := budget - headB - midB
+	wHead, cHead := writeUnesc(dst[:headB], src)
+	outPos := wHead
+
+	midStart := (len(src) - midB) / 2
+	if midStart < cHead {
+		midStart = cHead
+	}
+	wMid, cMid := writeUnesc(dst[outPos:outPos+midB], src[midStart:])
+	outPos += wMid
+	midEnd := midStart + cMid
+
+	tailStart := len(src) - tailB
+	if tailStart < midEnd {
+		tailStart = midEnd
+	}
+	if tailStart < len(src) && tailB > 0 {
+		wTail, _ := writeUnesc(dst[outPos:outPos+tailB], src[tailStart:])
+		outPos += wTail
+	}
+	return outPos
+}
+
+func hexValByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func populateTransport64(w *WireInput, p2x PVec2x, p4 *PVec4x) {
@@ -401,6 +461,16 @@ func populateTransport64(w *WireInput, p2x PVec2x, p4 *PVec4x) {
 	}
 
 	// ==================== 5. Real-Time WAF/NDR High-Frequency Attacker Attribution [176..183] ====================
+	if w.Session != nil && w.Session.UniquePathCount <= 2 && w.Session.Status4xxCount == 0 &&
+		w.Session.Status5xxCount == 0 && w.Session.PostReqCount == 0 && w.Session.DistinctAttackVectors == 0 &&
+		p2x[Dim2xHTTPMaxParamAtk] < 0.25 && p2x[Dim2xHTTPScannerUA] < 0.45 &&
+		!(w.Session.ClaimedBrowserUA && p4[Dim4xTLSBrowserJA] == 0) {
+		p4[Dim4xIATRegularity] *= 0.25
+		p4[Dim4xIATJitterBeacon] *= 0.25
+		if !w.Session.FollowedHiddenClue && w.Session.UniquePathCount <= 1 {
+			p4[Dim4xAIAgentThinkCadence] *= 0.20
+		}
+	}
 	scoreHighFreqAttackerAttribution(w, &p2x, p4)
 
 	// ==================== 6. Grey-box Packet Rhythm [184..191] ====================
@@ -460,8 +530,18 @@ func scoreHighFreqAttackerAttribution(w *WireInput, p2x *PVec2x, p4 *PVec4x) {
 		p4[Dim4xSessMultiVectorAtk] = clamp01(float64(s.DistinctAttackVectors) / 3.0)
 
 		// Error storm distinguishes 200-OK SPA static asset bursts (err=0) from high-QPS 4xx/5xx scanning & brute-force
-		errRate := float64(p4[Dim4xSess4xxRatio]) + 1.5*err5xxRat
-		p4[Dim4xSessErrorStorm] = clamp01((rps / 15.0) * errRate)
+		err5xxWeight := 1.5
+		pure5xxOutage := p4[Dim4xSess4xxRatio] < 0.05 && s.DistinctAttackVectors == 0 && p2x[Dim2xHTTPMaxParamAtk] < 0.25 &&
+			p2x[Dim2xHTTPScannerUA] < 0.45 && s.AuthFailStreak == 0 && s.ParamMutationRate < 0.15
+		if pure5xxOutage {
+			err5xxWeight = 0.25
+		}
+		errRate := float64(p4[Dim4xSess4xxRatio]) + err5xxWeight*err5xxRat
+		storm := clamp01((rps / 15.0) * errRate)
+		if pure5xxOutage && storm > 0.22 {
+			storm = 0.22
+		}
+		p4[Dim4xSessErrorStorm] = storm
 
 		claimedBrowser := s.ClaimedBrowserUA || p2x[Dim2xHTTPBrowserUA] >= 0.50
 		if claimedBrowser && (p4[Dim4xTLSAutoToolJA] >= 0.70 || (s.ReqCount >= 12 && s.StaticAssetCount == 0 && p4[Dim4xTLSBrowserJA] == 0)) {
@@ -608,7 +688,11 @@ func scoreDNSTunnel(d *DNSInfo) float32 {
 	if d.AnswerBytes >= 256 {
 		score += 0.15
 	}
-	return clamp01(score)
+	res := clamp01(score)
+	if (qt == "A" || qt == "AAAA" || qt == "") && subLen < 42 && d.AnswerBytes < 160 && res > 0.25 {
+		res = 0.25
+	}
+	return res
 }
 
 func scoreRawWireProtocols(raw []byte, dstPort uint16, isHTTP bool, p4 *PVec4x) {

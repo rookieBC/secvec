@@ -235,7 +235,7 @@ func selectCascadeWinner(cand, cur Prediction) bool {
 	}
 	// If candidate comes from a strictly higher-resolution model (e.g. 128d vs 64d) with solid confidence,
 	// trust the higher-resolution stage (crucial for 128d context false-positive suppression!).
-	if cand.EvaluatedDim > cur.EvaluatedDim && cand.Confidence >= 0.50 {
+	if cand.EvaluatedDim > cur.EvaluatedDim && (cand.Confidence >= 0.50 || (!cand.IsAttack && cur.IsAttack && cand.AttackProb < 0.50)) {
 		return true
 	}
 	if cand.EvaluatedDim == cur.EvaluatedDim {
@@ -383,8 +383,8 @@ func (e *Engine) AnalyzeFullStack(rawReq, rawResp []byte, meta FlowMeta, wire *W
 	rep := FlowAnalysisReport{Dissection: fd}
 
 	if e.PayloadChain != nil {
-		var bestAtk Prediction
-		hasAtk := false
+		var bestAtk, bestBenign, bestEval Prediction
+		hasAtk, hasBenign, hasEval := false, false, false
 		for _, p := range fd.Params {
 			if p.Location == LocHeader && p.Name == "user-agent" && !strings.ContainsAny(p.Value, "'\"${}<>;|`%\\") {
 				continue
@@ -392,7 +392,16 @@ func (e *Engine) AnalyzeFullStack(rawReq, rawResp []byte, meta FlowMeta, wire *W
 			// Pass full 128d p.Vec2x so Stage 1 sees [0..63] and Stage 2 sees [0..127] (including HTTP context!)
 			cv := e.PayloadChain.RunVec2x(p.Vec2x)
 			verdict := cv.Final
-			if verdict.IsAttack && verdict.Confidence >= 0.48 {
+			if !hasEval || verdict.Confidence > bestEval.Confidence {
+				bestEval = verdict
+				hasEval = true
+			}
+			if !verdict.IsAttack {
+				if !hasBenign || verdict.AttackProb > bestBenign.AttackProb {
+					bestBenign = verdict
+					hasBenign = true
+				}
+			} else if verdict.Confidence >= 0.48 {
 				rep.ParamHits = append(rep.ParamHits, ParamHit{
 					Location: p.Location,
 					Name:     p.Name,
@@ -412,8 +421,17 @@ func (e *Engine) AnalyzeFullStack(rawReq, rawResp []byte, meta FlowMeta, wire *W
 		}
 		if hasAtk {
 			rep.TopPayload = bestAtk
+		} else if hasBenign {
+			rep.TopPayload = bestBenign
+		} else if hasEval {
+			rep.TopPayload = bestEval
 		} else if len(fd.Params) > 0 {
-			rep.TopPayload = e.PayloadChain.RunVec2x(fd.Vec2x).Final
+			rep.TopPayload = Prediction{
+				Label:        ClassBenignAlphaIdent,
+				Meta:         LookupClassMeta(ClassBenignAlphaIdent),
+				Confidence:   0.95,
+				EvaluatedDim: DimPVec2x,
+			}
 		} else if wire != nil && len(wire.RawPayload) > 0 {
 			_, cv := e.PayloadChain.RunPayload(wire.RawPayload)
 			rep.TopPayload = cv.Final
@@ -525,7 +543,7 @@ func ProfileAttacker(rep *FlowAnalysisReport) AttackerProfile {
 	} else if rep.TrafficVerdict.Label == TfcReconScan && rep.TrafficVerdict.Confidence >= 0.55 {
 		setRole(RoleHighFreqScanner, 2, TfcReconScan, 0.65+0.22*rep.TrafficVerdict.Confidence)
 		prof.Reasons = append(prof.Reasons, "HTTP directory/endpoint reconnaissance sweep (404/403 probe)")
-	} else if rep.TrafficVerdict.Label == TfcAIAgentProbe && rep.TrafficVerdict.Confidence >= 0.55 {
+	} else if rep.TrafficVerdict.Label == TfcAIAgentProbe && rep.TrafficVerdict.Confidence >= 0.55 && v2[Dim2xHTTPIsStaticExt] < 0.85 {
 		setRole(RoleStealthAIAgent, 3, TfcAIAgentProbe, 0.68+0.22*rep.TrafficVerdict.Confidence)
 		prof.Reasons = append(prof.Reasons, "Non-browser AI agent probing metadata/API endpoints")
 	}

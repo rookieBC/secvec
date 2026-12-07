@@ -100,6 +100,57 @@ type Prediction struct {
 	TopDrivers      []DimExplanation `json:"top_drivers"`
 }
 
+// Calibrated non-blocking triage tiers derived from empirical precision / false-discovery-rate
+// audits across 31,822 external OOD payloads and 3,554 wild_holdout samples.
+const (
+	TierBenign   = "T0_Benign"   // !IsAttack or IsOOD: benign payload or context-suppressed code/doc/struct
+	TierLowNoise = "T1_LowNoise" // Conf < 0.55, AttackProb < 0.60, or ProtoSim < 0.55 (high FP zone; log/cluster only)
+	TierReview   = "T2_Review"   // Conf in [0.55, 0.80) (ambiguous syntax overlap zone, e.g. raw SQL SELECT; ~84% of OOD FPs sit < 0.80)
+	TierHigh     = "T3_High"     // Conf in [0.80, 0.90) (97.1% OOD Precision / 99.7% wild_holdout Precision; priority SOC alert)
+	TierCritical = "T4_Critical" // Conf >= 0.90 (99.94% OOD Precision / 100.0% wild_holdout Precision)
+)
+
+// AlertCredibility returns a calibrated [0..1] trust score for an attack verdict to help
+// downstream triage distinguish genuine exploits from low-margin / split-benign-vote false positives.
+// Returns 0 when !p.IsAttack or p.IsOOD.
+func (p Prediction) AlertCredibility() float32 {
+	if !p.IsAttack || p.IsOOD {
+		return 0
+	}
+	c := p.Confidence
+	if p.AttackProb > 0 && p.AttackProb < 0.60 {
+		c *= p.AttackProb / 0.60
+	}
+	if p.ProtoSimilarity > 0 && p.ProtoSimilarity < 0.55 {
+		c *= p.ProtoSimilarity / 0.55
+	}
+	if c < 0 {
+		return 0
+	}
+	if c > 1 {
+		return 1
+	}
+	return c
+}
+
+// TriageTier maps Prediction into one of 5 calibrated actionability tiers (T0_Benign .. T4_Critical).
+func (p Prediction) TriageTier() string {
+	if !p.IsAttack || p.IsOOD {
+		return TierBenign
+	}
+	c := p.AlertCredibility()
+	switch {
+	case c >= 0.90:
+		return TierCritical
+	case c >= 0.80:
+		return TierHigh
+	case c >= 0.55 && (p.AttackProb == 0 || p.AttackProb >= 0.60) && (p.ProtoSimilarity == 0 || p.ProtoSimilarity >= 0.55):
+		return TierReview
+	default:
+		return TierLowNoise
+	}
+}
+
 // NewEmptyModel creates an empty 64d Model for incremental prototype learning (v1 compatible).
 func NewEmptyModel(space SpaceKind) *Model {
 	return NewEmptyModelWithDim(space, DimPVec)
@@ -443,12 +494,19 @@ func prepareMLPInputInto(dst, raw, unit []float32, space SpaceKind) {
 				dst[i] = unit[i] * 0.25 // Damp opaque sketches for cross-host generalization
 			}
 		}
-	default:
+	default: // SpacePayload
 		for i := 0; i < n; i++ {
-			if allDimSpecs[i].Kind == InterpWhiteBox {
+			if i >= Dim2xHasHTTPCtx {
+				dst[i] = 0 // HTTP slots [88..127] belong exclusively to SpaceFlow
+				continue
+			}
+			switch allDimSpecs[i].Kind {
+			case InterpWhiteBox:
 				dst[i] = raw[i]
-			} else {
-				dst[i] = unit[i] * 1.4
+			case InterpGreyBox:
+				dst[i] = unit[i] * 0.90
+			default: // InterpOpaque reserved for Prototypes / Clustering / Incremental OOD, zeroed in supervised MLP
+				dst[i] = 0
 			}
 		}
 	}
@@ -831,11 +889,41 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 	hasDocOrCodeSupp := len(raw) >= DimPVec2x &&
 		(raw[Dim2xSuppressArticleHTML] >= 0.75 || raw[Dim2xSuppressProse] >= 0.85 ||
 			raw[Dim2xSuppressMinifiedJS] >= 0.75 || raw[Dim2xSuppressSourceCode] >= 0.75)
-	if m.Space == SpacePayload && hasDocOrCodeSupp && m.Classes[winIdx].Meta.IsAttack && atkMass < 0.55 {
-		for _, idx := range order[1:] {
-			if !m.Classes[idx].Meta.IsAttack {
-				winIdx = idx
-				break
+	fellBackToBenign := false
+	if m.Space == SpacePayload && numC > 1 && m.Classes[winIdx].Meta.IsAttack && m.Classes[winIdx].TrainedMLP {
+		var maxPrim, structAnom float32
+		for i := DimPrimSQLDML; i <= DimPrimPromptInj && i < len(raw); i++ {
+			if raw[i] > maxPrim {
+				maxPrim = raw[i]
+			}
+		}
+		if len(raw) >= DimPVec2x {
+			for i := Dim2xSubSQLiUnionStack; i <= Dim2xShortProbeRisk && i < len(raw); i++ {
+				if i <= Dim2xFormatProtoAnomaly || i >= Dim2xMultiPrimConfirm {
+					if raw[i] > maxPrim {
+						maxPrim = raw[i]
+					}
+				}
+			}
+		}
+		for _, sd := range [4]int{DimBinaryCtrlRatio, DimQuoteImbalance, DimWeirdWhitespace, DimCommentNullSignal} {
+			if sd < len(raw) && raw[sd] > structAnom {
+				structAnom = raw[sd]
+			}
+		}
+		if DimNestedEncodeDepth < len(raw) && raw[DimNestedEncodeDepth] >= 0.55 && raw[DimNestedEncodeDepth] > structAnom {
+			structAnom = raw[DimNestedEncodeDepth]
+		}
+		noEnc := DimNestedEncodeDepth >= len(raw) || raw[DimNestedEncodeDepth] < 0.35
+		if (hasDocOrCodeSupp && (atkMass < 0.55 || (maxPrim < 0.15 && atkMass < 0.75))) ||
+			(maxPrim < 0.08 && structAnom < 0.35 && noEnc && atkMass < 0.78) ||
+			(maxPrim < 0.12 && structAnom < 0.45 && atkMass < 0.52) {
+			for _, idx := range order[1:] {
+				if !m.Classes[idx].Meta.IsAttack {
+					winIdx = idx
+					fellBackToBenign = true
+					break
+				}
 			}
 		}
 	}
@@ -843,6 +931,9 @@ func (m *Model) PredictSlice(rawIn []float32) Prediction {
 	winSim := protoSim[winIdx]
 
 	conf := float32(finalScore[winIdx])
+	if fellBackToBenign && 1.0-atkMass > float64(conf) {
+		conf = float32(1.0 - atkMass)
+	}
 	oodFloor := m.OODMinSim
 	if oodFloor <= 0 {
 		oodFloor = 0.48

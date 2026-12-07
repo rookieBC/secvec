@@ -349,8 +349,27 @@ func computeTierLocalFisherWeights(labels []string, byLabel map[string][][]float
 			fw[base+off] = float32(rawW[off] / meanW)
 		}
 	}
-	// Apply domain subspace focus for Flow (HTTP [88..119]) and Wire (Transport & High-Freq Attacker [128..183])
+	// Apply domain subspace focus for Payload, Flow (HTTP [88..119]), and Wire (Transport & High-Freq Attacker [128..183])
 	switch space {
+	case SpacePayload:
+		for d := 0; d < D; d++ {
+			if d >= Dim2xHasHTTPCtx {
+				fw[d] = 0
+				continue
+			}
+			switch allDimSpecs[d].Kind {
+			case InterpWhiteBox:
+				fw[d] *= 1.20
+			case InterpGreyBox:
+				fw[d] *= 0.90
+			default:
+				if d >= Dim2xMidTokenSketchStart && d < Dim2xMidTokenSketchStart+Dim2xMidTokenSketchCount {
+					fw[d] *= 0.35
+				} else {
+					fw[d] *= 0.60
+				}
+			}
+		}
 	case SpaceFlow:
 		for d := 0; d < D; d++ {
 			switch {
@@ -804,7 +823,27 @@ func trainMatryoshkaFocalMLP(samples []Sample, labelToID map[string]int, isAttac
 			bc1 := 1.0 - math.Pow(beta1, float64(step))
 			bc2 := 1.0 - math.Pow(beta2, float64(step))
 
-			adamWUpdate(w1, gW1, mW1, vW1, invB, lr, cfg.WeightDecay, beta1, beta2, bc1, bc2, eps)
+			if cfg.Space == SpacePayload {
+				for h := 0; h < H; h++ {
+					off := h * D
+					for d := 0; d < D; d++ {
+						if d >= Dim2xHasHTTPCtx || allDimSpecs[d].Kind == InterpOpaque {
+							w1[off+d] = 0
+							continue
+						}
+						wd := cfg.WeightDecay
+						idx := off + d
+						grad := gW1[idx] * invB
+						mW1[idx] = beta1*mW1[idx] + (1.0-beta1)*grad
+						vW1[idx] = beta2*vW1[idx] + (1.0-beta2)*grad*grad
+						mHat := mW1[idx] / bc1
+						vHat := vW1[idx] / bc2
+						w1[idx] = w1[idx]*(1.0-lr*wd) - lr*mHat/(math.Sqrt(vHat)+eps)
+					}
+				}
+			} else {
+				adamWUpdate(w1, gW1, mW1, vW1, invB, lr, cfg.WeightDecay, beta1, beta2, bc1, bc2, eps)
+			}
 			adamWUpdate(b1, gB1, mB1, vB1, invB, lr, 0, beta1, beta2, bc1, bc2, eps)
 			adamWUpdate(w2, gW2, mW2, vW2, invB, lr, cfg.WeightDecay, beta1, beta2, bc1, bc2, eps)
 			adamWUpdate(b2, gB2, mB2, vB2, invB, lr, 0, beta1, beta2, bc1, bc2, eps)

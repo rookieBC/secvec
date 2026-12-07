@@ -1,28 +1,56 @@
-# secvec (v2)
+# secvec (v2.2)
 
-`secvec`（`github.com/yaklang/secvec`）是一个**基于 [`github.com/yaklang/minirehs`](https://github.com/yaklang/minirehs)（C99 16-bucket Fat Teddy SIMD + Glushkov 位并行 `BackendMVS` + Go 原生 `minirehs/ragel` 算子链组合子编译器）、单协程确定性串行执行、高可解释**的安全载荷、超长文档、HTTP 交互与底层传输流量向量化（Security Embedding）及轻量级分类学习引擎。
+`secvec`（`github.com/yaklang/secvec`）是一个**基于 [`github.com/yaklang/minirehs`](https://github.com/yaklang/minirehs)（C99 16-bucket Fat Teddy SIMD + Glushkov 位并行 `BackendMVS` + Go 原生 `minirehs/ragel` 算子链组合子编译器）、单协程确定性串行执行、高可解释**的安全载荷、长文档、HTTP 交互与底层传输流量向量化（Security Embedding）及轻量级**非阻断风险评分 / 告警分诊 / 聚类**引擎。
 
-它无需任何深度学习或外部推理框架（无 ONNX / Python 运行时，仅在 `CGO_ENABLED=1` 下静态编译链接 `minirehs` 与 `go-pcre2-lite`），专为实时 WAF、IDS/NDR 流量探针、MITM 代理审计、富文本/代码平台防夹带与 AI 黑客防护打造：将任意长度参数/长文档 Payload、HTTP Request/Response 双向报文及 L4/TLS/DNS/会话时序遥测统一编码进**协议栈三层嵌套套娃向量空间**：
+它无需任何深度学习或外部推理框架（无 ONNX / Python 运行时，仅在 `CGO_ENABLED=1` 下静态编译链接 `minirehs` 与 `go-pcre2-lite`），定位为**MITM 代理审计、WAF/NDR 旁路观测（Observability）、告警优先级排序与无监督样本聚类底座**，将任意长度参数/长文档 Payload、HTTP Request/Response 双向报文及 L4/TLS/DNS/会话时序遥测统一编码进**协议栈三层嵌套套娃向量空间**：
 
 $$\text{PVec}(64) \subset \text{PVec2x}(128) \subset \text{PVec4x}(256)$$
 
-支持**零截断语法感知分段扫描（`SplitSegments` + `AnalyzeDocument`）、单遍编译态算子链深度与二级转移频谱、多分辨率串行漏斗（`CascadeFunnel`）、上下文感知消误报、CWE / MITRE ATT&CK 分类、纯 Go 模型训练与动态升降级（`Downgrade`/`Upgrade`）、`.svmodel`（v2/v1 兼容）导出重载、免重训小样本增量学习以及无监督自动聚类打标**。
+支持**有界多窗口语法感知分段扫描（`SplitSegments` + `AnalyzeDocument`）、单遍编译态算子链深度与正交转移频谱、多分辨率串行漏斗（`CascadeFunnel`）、上下文消误报、CWE / MITRE ATT&CK 风险打分与归因、纯 Go 模型训练与动态升降级（`Downgrade`/`Upgrade`）、`.svmodel`（v2/v1 兼容）导出重载、免重训小样本增量学习以及无监督自动聚类打标**。
+
+---
+
+## 架构定位与适用边界（非阻断风险评分 / 告警分诊 / 向量检索与聚类引擎）
+
+> [!IMPORTANT]
+> **`secvec` 的核心定位是“非阻断（Non-Blocking）”可解释安全向量化、连续风险评分、告警富化分诊与无监督聚类引擎，而非单凭单一 `IsAttack` 布尔阈值的独立线上硬阻断（Hard-Blocking）WAF/IPS。**
+
+- **推荐生产用法**：
+  1. **旁路风险评分与告警优先级分诊（Triage & Prioritization）**：结合 `Predict2x()` 的连续 `Confidence`、同类族 `Probs`、`IsOOD` 拒识标志与白盒 Top 贡献维度（`TopDrivers`），将海量 WAF/API/Agent 日志按真实威胁置信度分层降噪或自动聚类（`ClusterAndTag`）。
+  2. **参数/长文段落级精准定位（Attribution & Enrichment）**：消费 `AnalyzeHTTP()` 的分位置 `ParamHits`（`Query` / `Cookie` / `Header` / `Body` / `JSON Key`）与 `AnalyzeDocument()` 返回的非围栏异常段落字节区间 `Findings`（`[ByteStart, ByteEnd)` + `DominantChain`），辅助下游精确规则或人工审计快速聚焦。
+  3. **策略联动建议**：统计分类器在复杂/混淆语料下存在固有精度边界（如纯语义 Prompt Injection、无头反序列化或合法 SQL 查询与注入句的语法重叠）；**如需触发线上阻断动作，应由策略引擎将 `secvec` 风险分、`Attacker.Score` 与精确语法解析器/规则引擎/频率限制协同判定，避免单一模型直连硬拦截。**
+- **v2.2 工程加固与去过拟合摘要（含 v2.1 全量修复）**：
+  - **监督 MLP 与黑盒原型彻底解耦 + 零原语碰撞兜底**：用 `8×36` Paley Hadamard + `H16` 中心化正交矩阵重构 `syntax_rhythm [40..47]`；在 `SpacePayload` MLP 训练与推理中清零未采集 HTTP（`[88..127]`）与 `InterpOpaque`（`[48..63, 84..87, 192..255]`）列，使 MLP **100% 专注 60 维白盒 + 8 维正交灰盒信号**，同时保留 `InterpOpaque` 供原型匹配、无监督聚类（`ClusterAndTag`）与增量 OOD 扩展；叠加“零原语高确定度回退护栏”，彻底消除 SQL DDL、`traceparent` 与纯字母数字表单项的黑盒 Hash 碰撞误报。
+  - **DoS 有界多窗口扫描、长重复字节流折叠与 HTTP 零分配尾兜底**：`AnalyzeDocument` 对 `<= 64KB` 全量直扫、超大输入（`> 64KB`）执行 `4×16KB` 对齐采样，并对 `>= 1KB` 单字节超长填充（如 `8KB..128KB` `'A'` 缓冲区溢出前置填充）执行带精准偏移映射的游程折叠（防止尾巴 RCE 载荷被稀释）；`extractKVQuery2x` 对超出 48 个配额的 Query 参数直接零堆分配扫描过滤。
+  - **抗夹带、Tier-2 抑制器修复与 HTTP/规则盲区清零**：将 Tier-2 子原语 `[64..75]` 纳入 `suppress_prose` 的 `maxCorePrim` 守卫，修复无引号/科学计数法 `UNION SELECT` 被自然语言抑制器误消的问题；`AnalyzeFullStack` 在零参数命中时直接沿用最佳参数判决而非二次拼接池化全包向量 `fd.Vec2x`；补齐 SSI 指令（`<!--#exec`）、`getent`/`printf`/`|rev` 子命令及逆序/孤立换行 CRLF 原语，并清理硬编码捷径 `"diagnostic trace parameter"`。
+  - **流/传输硬负例与零泄漏 OOD 扩充**：新增 `kube-probe` 周期健康检查、纯 5xx 上游故障、CloudFront CDN DNS 与常见 SDK（`okhttp`/`axios`/`prometheus`）区分，并融入严格去重（0 重叠）的外部 OOD 训练样本重训全部 5 个模型。
+
+### 置信度分层与误报判别指南（`Confidence` / `AlertCredibility()` / `TriageTier()`）
+
+在 `31,822` 条外部 OOD 盲测载荷（共产生 `11,503` 条 `IsAttack=true` 告警）与 `3,554` 条 `wild_holdout` 样本上，实测 `Confidence` 区分**真攻击 vs 误报**的 `ROC-AUC = 0.8479`（`0.80` 与 `0.90` 处存在陡峭跃迁）。可直接调用 `pred.AlertCredibility()` 与 `pred.TriageTier()` 按下表分级消费：
+
+| 置信度分级 (`TriageTier()`) | `Confidence` / `AlertCredibility` 门槛 | 外部 OOD 真实攻击率 (Precision / 误报占比 FDR) | `wild_holdout` 真实攻击率 | 业务与运营处理建议 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`T4_Critical`** | **`>= 0.90`** | **`99.94%`** (`1,572 TP vs 1 FP`, FDR `0.06%`) | **`100.00%`** (`161 TP / 0 FP`) | **极高可信**：几乎无误报，可直连高优 SOC 告警或联动精确规则阻断 |
+| **`T3_High`** | **`[0.80, 0.90)`** | **`97.06%`** (`6,402 TP vs 194 FP`, FDR `2.94%`) | **`99.72%`** (`1,076 TP / 3 FP`) | **高可信主力区间**：与 `>=0.90` 合并即可**过滤 `84.25%`（`1,043 / 1,238`）的外部误报** |
+| **`T2_Review`** | **`[0.55, 0.80)`** 且 `AttackProb >= 0.60` | **`68.2%–78.1%`**（合法 `SELECT` 查询多落在此档 `0.77`） | **`98.2%`** (`275 TP / 6 FP`) | **人工复核 / 规则二次确认区**：占全部 OOD 误报的 `71.5%`，不宜单独阻断 |
+| **`T1_LowNoise`** | `< 0.55` 或 `AttackProb < 0.60` 或 `ProtoSim < 0.55` | `< 71%`（其中 `AttackProb < 0.55` 时 **`90.62%` 为误报**） | `100%`（极少命中） | **仅审计落盘 / `ClusterAndTag` 聚类**：存在多类平票碰撞，建议降噪隐藏 |
 
 ---
 
 ## 核心特性（v2 + `minirehs/ragel` 编译态架构）
 
-- **`CGO_ENABLED=1` 单遍 SIMD/MVS 自动机引擎（零截断、零 `countSubstrings` 循环）**：
-  - 彻底废除 `1024B` 头尾截断盲区：通过零拷贝语法感知分段器 `SplitSegments` 与 `minirehs/ragel` 单遍编译态程序，在 `< 400µs`（`0 allocs/op`）内完成 `32KB` 长文档全扫，并在 `< 15µs` 内完成短载荷向量化+分类推理；
+- **`CGO_ENABLED=1` 单遍 SIMD/MVS 自动机引擎（有界多窗口、零 `countSubstrings` 循环）**：
+  - 摒弃朴素 `1024B` 头尾截断：通过零拷贝语法感知分段器 `SplitSegments` 与 `minirehs/ragel` 单遍编译态程序，在亚毫秒内完成 `32KB` 长文档扫描（`<= 64KB` 全扫，`> 64KB` 有界 `4×16KB` 采样）；
   - 内联围栏状态门控（```` ``` ```` / `~~~` / `<code>` / `<pre>`）在同一次自动机扫描中区分**文章代码块教学示例**与**非围栏真实夹带攻击（Needle-in-a-Haystack）**，精确返回异常段落字节区间 `[ByteStart, ByteEnd)`。
 - **协议栈三层套娃向量与严格前缀恒等**：
-  - **`PVec` (`[64]float32`，兼容 v1 别名 `Vec64`)**：`[0..63]` L7 核心 Payload 层（含 3 遍按需 URL/HTML/JSON/Unicode/MySQL 内联注释/Log4j `${lower:...}` 展开、双路 Base64 内窥解码、44 条 `minirehs/ragel` 攻击算子链与二级算子转移频谱）。
+  - **`PVec` (`[64]float32`，兼容 v1 别名 `Vec64`)**：`[0..63]` L7 核心 Payload 层（含 3 遍按需 URL/HTML/JSON/Unicode/MySQL 内联注释/Log4j `${lower:...}` 展开、双路 Base64 内窥解码、44+ 条 `minirehs/ragel` 攻击算子链与 Paley/Walsh 正交转移频谱）。
   - **`PVec2x` (`[128]float32`)**：在 `PVec` 后扩展 `[64..87]` 细分漏洞子原语（含恶意 Packer/JSFuck/无字母 WebShell、原型链污染 `__proto__` 与格式化串 `%n%n`）+ **6 维高精度业务降误报抑制器（自然散文、`.min.js`/`_0x` 前端压缩混淆 JS、多语言工程源码、Markdown 技术文章与 CMS 富文本 HTML、合规 URL/邮箱、配平 JSON/签名 JWT）**，以及 `[88..127]` **HTTP 应用协议与 WAF 交互层**。
   - **`PVec4x` (`[256]float32`)**：在 `PVec2x` 后扩展 `[128..191]` **L4 传输分片/微 Chunk 拆分/TCP 慢速耗尽/TLS 指纹与 DGA 域名/C2 抖动心跳/AI 黑客推理停顿节奏/DNS 隐蔽隧道/Redis-JRMP-SMB 原生二进制魔数 + 实时 NDR 高频攻击源锁定层（`[176..183]`）**，以及 `[192..255]` **64 桶多尺度字节与跳字（Skip-gram）宽幅全息指纹**。
   - **比特级前缀恒等（Tier-Local Scaling）**：每个 64 维层块独立计算与块内定标，`p4x.To2x() == p2x`、`p2x.ToPVec() == pvec` 乃至归一化后的 `u4x.To2x() == u2x` 均满足**比特级恒等**；`pvec.Upgrade2x()` / `Upgrade4x()` 自动零填充正交子空间并将未采集协议存在掩码位置 `0`。
-- **实时 WAF + NDR 攻击源归因（`FlowAnalysisReport.Attacker` —— 找出“谁在攻击”）**：自动融合 L7 载荷命中、HTTP WAF 绕过/回显闭环与 256d 会话高频遥测，精准锁定 `WAFExploitActor`、`HighFreqScanner`、`BruteForceActor`、`WebShellImplant`、`StealthAIAgent`、`RawProtoIntruder` 等攻击者角色，同时对 **50+ RPS 的正常 SPA 浏览器静态资源突发与高并发内部微服务保持 0% 误拦**。
+- **实时 WAF + NDR 攻击源归因（`FlowAnalysisReport.Attacker` —— 找出“谁在攻击”）**：自动融合 L7 载荷命中、HTTP WAF 绕过/回显闭环与 256d 会话高频遥测，在多维度下辅助识别 `WAFExploitActor`、`HighFreqScanner`、`BruteForceActor`、`WebShellImplant`、`StealthAIAgent`、`RawProtoIntruder` 等风险主体，同时保护 **50+ RPS 正常 SPA 浏览器突发、微服务纯 5xx 上游故障、周期 K8s `/healthz` 探针与 CDN DNS 解析**。
 - **全透明可解释性白皮书**：哪些维度人类可直读（`whitebox`）、哪些是半可解释转移频谱（`greybox`）、哪些是机器全息指纹（`opaque`）及每一维的数学公式均完整记录在 **[`docs/DIMENSIONS.md`](./docs/DIMENSIONS.md)** 中，并由单元测试 `TestDimensionDocSync` 自动强制同步。
-- **万级真实正负样本与野生盲测套件（11,033 条野生基准 + 5,454 条主套件）**：**[`examples/`](./examples/)** 目录内置真实生产 `.min.js` 前端包（`256B ~ 64KB`）、多语言工程源码、含漏洞示例围栏的安全技术长文、`5KB ~ 48KB` 长文夹带攻击以及 `SecLists` / `PayloadsAllTheThings` / `OWASP CRS` / `nuclei-templates` CVE 盲测集，配套 5 个可直接 `CGO_ENABLED=1 go run` 的实战程序。
+- **万级真实正负样本与野生盲测套件（11,033 条野生基准 + OOD 训练集）**：**[`examples/`](./examples/)** 目录内置真实生产 `.min.js` 前端包（`256B ~ 64KB`）、多语言工程源码、含漏洞示例围栏的安全技术长文、`5KB ~ 48KB` 长文夹带攻击以及 `SecLists` / `PayloadsAllTheThings` / `OWASP CRS` / `nuclei-templates` CVE 盲测集与零重叠 `external_ood_train.jsonl` 训练集，配套 5 个可直接 `CGO_ENABLED=1 go run` 的实战程序。
 - **动态维度模型与套娃训练器**：
   - 支持 `64 / 128 / 256` 动态维度混合分类器（层内独立 Fisher 判别加权 + 类内多原型球面 K-Means++ + Hard-Negative Focal Loss + 套娃前缀联合正则 MLP + 温度校准）；
   - 支持 `Model.Downgrade(64)` 无损裁剪边缘极速初筛模型、`Model.Upgrade(256)` 零填充扩展高阶协议维度继续增量学习；
@@ -50,32 +78,34 @@ go get github.com/yaklang/secvec
 
 ---
 
-## Holdout 泛化精度与万级真实代码 / JS 混淆 / 文章 / CVE 盲测（16,488 条全套样本）
+## Holdout 泛化精度与万级真实代码 / JS 混淆 / 文章 / CVE 盲测（`wild_holdout` + OOD 重训）
 
 ### 1. 标准零模板重叠 Holdout 基准评测
 
-涵盖多态编码绕过攻击、JSFuck/Packer/原型链污染/格式化串，以及 `.min.js` 前端压缩包、`_0x` 商业混淆代码、多语言工程源码、安全教程文章、CMS 富文本 HTML、高并发 SPA 浏览器（`60+ RPS`）与高并发内部微服务（`80 RPS`）难负例：
+涵盖多态编码绕过攻击、JSFuck/Packer/原型链污染/格式化串，以及 `.min.js` 前端压缩包、`_0x` 商业混淆代码、多语言工程源码、安全教程文章、CMS 富文本 HTML、Prometheus/OIDC/K8s 健康探针、纯 5xx 上游故障、高并发 SPA 浏览器（`60+ RPS`）与高并发内部微服务（`80 RPS`）难负例：
 
 | 评测模型与维度层级 | Holdout 样本数 | 总体准确率 (Acc) | 全类 Macro-F1 | 攻击类 Macro-F1 | 正常样本误报率 (Benign FPR) | 高迷惑难负例误报率 (Hard-Neg FPR) |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`Matryoshka PVec2x (128d)`（默认预置）** | 518 | **99.81%** | **0.9979** | **1.0000** | **0.00%** (0/170) | **0.00%** (0/90) |
-| **`Standalone PVec (64d)`（边缘极速初筛）** | 518 | **97.30%** | **0.9674** | **0.9789** | **0.00%** (0/170) | **0.00%** (0/90) |
-| **`Full-Stack PVec4x (256d)`** | 518 | **96.91%** | **0.9684** | **0.9848** | **0.59%** (1/170) | **1.11%** (1/90) |
-| **`HTTP RequestClass (128d)`** | 420 | **100.00%** | **1.0000** | **1.0000** | **0.00%** (0/340) | — |
-| **`HTTP ResponseClass (128d)`** | 210 | **100.00%** | **1.0000** | **1.0000** | **0.00%** (0/150) | — |
-| **`HTTP TrafficClass (128d)`** | 210 | **100.00%** | **1.0000** | **1.0000** | **0.00%** (0/90) | — |
-| **`Transport WireClass (256d, 9 类)`** | 66 | **100.00%** | **1.0000** | **1.0000** | **0.00%** (0/18) | **0.00%** (0/18) |
+| **`Matryoshka PVec2x (128d)`（默认预置）** | 518 | **99.81%** | **0.9980** | **0.9982** | **0.00%** (0/170) | **0.00%** (0/90) |
+| **`Full-Stack PVec4x (256d)`** | 518 | **99.81%** | **0.9980** | **0.9982** | **0.00%** (0/170) | **0.00%** (0/90) |
+| **`Standalone PVec (64d)`（边缘极速初筛）** | 518 | **95.95%** | **0.9536** | **0.9488** | **0.00%** (0/170) | **0.00%** (0/90) |
+| **`m128.Downgrade(64d)` 裁剪保持** | 518 | **97.10%** | **0.9636** | **0.9660** | **0.00%** (0/170) | **0.00%** (0/90) |
+| **`HTTP RequestClass (128d)`** | 500 | **100.00%** | **1.0000** | **1.0000** | **0.00%** (0/420) | — |
+| **`HTTP ResponseClass (128d)`** | 250 | **100.00%** | **1.0000** | **1.0000** | **0.00%** (0/190) | — |
+| **`HTTP TrafficClass (128d)`** | 250 | **100.00%** | **1.0000** | **1.0000** | **0.00%** (0/120) | — |
+| **`Transport WireClass (256d, 9 类)`** | 84 | **100.00%** | **1.0000** | **1.0000** | **0.00%** (0/36) | **0.00%** (0/36) |
 
 ### 2. 11,033 条真实野生 GitHub / CVE 与生产 `.min.js` / 源码 / 长文章盲测（`examples/04_wild_github_audit`）
 
-在完全未参与训练、严格按源文件哈希隔离的 `wild_holdout` 盲测集（`3,554` 条：`1,709` 条野生攻击 + `1,845` 条真实复杂负样本）上：
-- **真实复杂负样本全分项 `< 0.5%` 超低误报（`SensitivityBalanced`，总体误报率仅 `0.16%`，`3 / 1,845`；三大高难体裁合计误报率 `0.23% < 0.5%`）**：
-  - `source_code`（`430` 条多语言 Go/TS/Python/Java/C99/SQL-DDL/YAML 源码文件）：**`0 / 430` 误报（`0.00%` FPR）**；
-  - `tech_article`（`351` 篇含 ```` ``` ```` 漏洞复现代码块的中英文安全研究博客与 HTML 长文）：仅 `1 / 351` 误报（**`0.28%` FPR `< 0.5%`**）；
-  - `minified_js`（`542` 条真实生产 `.min.js` / Webpack / Vite / UMD / CodeMirror 打包产物）：仅 `2 / 542` 误报（**`0.37%` FPR `< 0.5%`**）；
-  - `structured`（`372` 条大型 OpenAPI / JSON / GraphQL / JWT 报文）与 `prose`（`150` 条自然语句）：**`0 / 522` 误报（`0.00%` FPR）**。
-- **长文夹带攻击检出率与偏移定位率（`5KB ~ 48KB` 中后段非围栏注入，`N=200`）**：**`98.50%` 威胁召回率（`197 / 200`）**、**`98.00%` 字节区间精准定位率（`196 / 200`）**，通过 `AnalyzeDocument` 输出异常段落起止字节偏移 `[ByteStart, ByteEnd)` 与主导算子链名称。
-- **未见野生攻击总体威胁召回率**：**`90.05%`（`1,539 / 1,709`）**，其中 `AtkJNDI` **`100.00%`**、`AtkNoSQLiLDAPi` **`100.00%`**、`AtkCRLF` **`100.00%`**、`AtkPathTraversal` **`98.34%`**、`AtkSSRF` **`95.95%`**、`AtkSSTI` **`95.51%`**、`AtkXSS` **`93.21%`**、`AtkXXE` **`92.00%`**。
+在完全未参与训练、严格按源文件哈希隔离的 `wild_holdout` 盲测集（`3,554` 条：`1,709` 条野生攻击 + `1,845` 条真实复杂负样本，移除测试集硬编码捷径字符串后）上：
+- **真实复杂负样本误报率（`SensitivityBalanced`，总体误报率 `0.49%`，`9 / 1,845`；三大高难体裁合计误报率 `0.68%`）**：
+  - `structured`（`372` 条大型 OpenAPI / JSON / GraphQL / JWT 报文）：**`0 / 372` 误报（`0.00%` FPR）**；
+  - `prose`（`150` 条自然语句）：**`0 / 150` 误报（`0.00%` FPR）**；
+  - `source_code`（`430` 条多语言 Go/TS/Python/Java/C99/SQL-DDL/YAML 源码文件）：`1 / 430` 误报（**`0.23%` FPR**）；
+  - `tech_article`（`351` 篇含 ```` ``` ```` 漏洞复现代码块的中英文安全研究博客与 HTML 长文）：`2 / 351` 误报（**`0.57%` FPR**）；
+  - `minified_js`（`542` 条真实生产 `.min.js` / Webpack / Vite / UMD / CodeMirror 打包产物，移除不安全盲放免检后）：`6 / 542` 误报（**`1.11%` FPR**）。
+- **长文夹带攻击检出率与偏移定位率（`5KB ~ 48KB` 中后段非围栏注入，`N=200`，去除了 `"diagnostic trace parameter"` 捷径后）**：**`97.50%` 威胁召回率（`195 / 200`）**、**`97.50%` 字节区间精准定位率（`195 / 200`）**，通过 `AnalyzeDocument` 输出异常段落起止字节偏移 `[ByteStart, ByteEnd)` 与主导算子链名称。
+- **未见野生攻击总体威胁召回率**：**`91.16%`（`1,558 / 1,709`）**，精确家族命中 **`77.36%`（`1,322 / 1,709`）**，其中 `AtkJNDI` **`100.00%`**、`AtkNoSQLiLDAPi` **`100.00%`**、`AtkPathTraversal` **`99.38%`**、`AtkSSTI` **`97.44%`**、`AtkSSRF` **`95.95%`**、`AtkXSS` **`94.80%`**、`AtkCodeWebShell` **`87.50%`**、`AtkXXE` **`86.00%`**、`AtkOpenRedirect` **`85.00%`**、`AtkSQLi` **`84.54%`**、`AtkCMDi` **`76.42%`**、`AtkCRLF` **`75.00%`**、`AtkPromptInjection` **`37.93%`**。
 
 ---
 
@@ -193,8 +223,8 @@ BenchmarkDissectHTTPFlow2x128     22,782 ns/op   13.21 MB/s               (~43,9
 BenchmarkCascadeFunnelFastScalar   1,738 ns/op 1216 B/op    2 allocs/op  (~575,300 QPS/core)
 ```
 
-- **水平扩展带宽折算**：单核标量漏斗初筛达 **`57.5 万 QPS`**（16 核无锁并行超 **`920 万 QPS`**）；单核短载荷向量化+推理平均 **`11.17 µs`**；`32KB` 长文档零截断分段全扫 **`396.5 µs`（`82.2 MB/s`，`0 allocs/op`）**。
-- **内置全套 5 个预训练模型总体积**：合计约 **`298 KB`**（`payload` + `request` + `response` + `traffic` + `wire`，可通过 `CGO_ENABLED=1 go generate ./...` 一键确定性重训练并执行 Holdout 精度门禁校验）。
+- **水平扩展带宽折算**：单核标量漏斗初筛达 **`57.5 万 QPS`**（16 核无锁并行超 **`920 万 QPS`**）；单核短载荷向量化+推理平均 **`11.17 µs`**；`32KB` 长文档有界分段全扫 **`396.5 µs`（`82.2 MB/s`，`0 allocs/op`）**。
+- **内置全套 5 个预训练模型总体积**：合计约 **`285 KB`**（`payload` + `request` + `response` + `traffic` + `wire`，可通过 `CGO_ENABLED=1 go generate ./...` 一键确定性重训练并执行 Holdout 精度门禁校验）。
 
 ## License
 

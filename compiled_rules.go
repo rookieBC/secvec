@@ -271,10 +271,10 @@ func mustCompileRulesEngine() *payloadRulesEngine {
 	opTautEq := b.Cat(CatLogicComp, safeLitGroup(b,
 		"1=1", "0=0", "2=2", "1=2", "1 = 1", "0 = 0",
 		"'='", "\"=\"", "'a'='a", "'1'='1", "'x'='x", "\"a\"=\"a", "\"1\"=\"1",
-		"')=('", "or true", "and true", "or 1)", "or(1)", "like '%", "is not null", "rlike "))
+		"')=('", "' or true--", "\" or true--", "or true--", "' or true #", "or 1)", "or(1)", "like '%"))
 	opQuoteOrTaut := b.Cat(CatLogicComp, safeLitGroup(b,
-		"' or '", "\" or \"", "' or 1", "\" or 1", "') or (",
-		"'||'", "'&&'", "' and '", "' and 1", "' and 0",
+		"' or 1", "\" or 1", "') or (",
+		"'||'", "'&&'", "' and 1", "' and 0",
 		"1' or ", "admin' or", "'or'1'='1", "'or 1=1", "\")or(\"", "')or('", "' or true",
 		"or 0=0", "or 1=1", "or 2=2", "and 1=1", "and 0=0", "or '1'", "or 'a'", "' or 0=0"))
 
@@ -295,12 +295,14 @@ func mustCompileRulesEngine() *payloadRulesEngine {
 
 	opSQLTimeLead := b.Cat(CatQuoteDelim, safeLitGroup(b,
 		"' and ", "\" and ", "' or ", "') and ", "'; ", "'||", "'&&", "select "))
-	opSQLTimeFn := b.Cat(CatSQLFuncSys, safeLitGroup(b,
-		"sleep(", "pg_sleep(", "waitfor delay", "waitfor time",
-		"benchmark(", "dbms_pipe.receive_message", "dbms_lock.sleep"))
+	opSQLTimeFn := b.Cat(CatSQLFuncSys, ragel.Alt(
+		b.Re(`(?:pg_sleep|sleep|benchmark|randomblob|generate_series)\s*\(`, 0),
+		safeLitGroup(b,
+			"waitfor delay", "waitfor time", "dbms_pipe.receive_message", "dbms_lock.sleep")))
 	opSQLErrSys := b.Cat(CatSQLFuncSys, safeLitGroup(b,
 		"extractvalue(", "updatexml(", "gtid_subset(", "floor(rand(", "exp(~(select",
 		"information_schema", "pg_catalog", "sqlite_master", "sys.databases", "sysobjects",
+		"rdb$database", "dbms_utility", "case when ",
 		"@@version", "@@datadir", "load_file(", "into outfile", "into dumpfile",
 		"xp_cmdshell", "xp_dirtree", "sp_oacreate", "sp_executesql",
 		"utl_http", "utl_inaddr", ",chr(", "(chr(", "+chr(", ",char(", "(char(", "+char(", "char(0x",
@@ -308,6 +310,7 @@ func mustCompileRulesEngine() *payloadRulesEngine {
 
 	opXSSBreakout := b.Cat(CatMarkupTag, safeLitGroup(b,
 		"\"><", "'><", "\" on", "' on", "/onload=", "/onerror=", "/ontoggle=",
+		"';alert(", "\";alert(", "';confirm(", "\";confirm(", "string.fromcharcode(",
 		"</script>", "</textarea>", "</title>", "</style>", "--><", "javascript:"))
 	opXSSScriptOpen := b.Cat(CatMarkupTag, safeLitGroup(b,
 		"<script>", "<script ", "<script/", "<script\t", "<script\n"))
@@ -315,18 +318,19 @@ func mustCompileRulesEngine() *payloadRulesEngine {
 		b.Re(`<\s*(?:script|iframe|object|embed|details|marquee|video|audio|source|body|input|style|base|meta|xml)[\s/>]`, 0),
 		b.Re(`<\s*(?:svg|img|xss|math)[\s/>]`, 0),
 	))
-	opXSSEvent := b.Cat(CatEventProto, safeLitGroup(b,
-		"onerror=", "onload=", "onmouseover=", "onfocus=", "onclick=", "ontoggle=",
-		"onmouseenter=", "onanimationstart=", "onbeforeinput=", "onpointerover=", "onauxclick=",
-		"onsubmit=", "onblur=", "onpageshow=", "onhashchange=", "oncut=", "onpaste=", "ondrag=",
-		"ondblclick=", "onmousemove=", "onmousedown=", "onmouseup=", "onmouseout=",
-		"onkeydown=", "onkeyup=", "onkeypress=", "onchange=", "oninput=", "onselect=",
-		"onwheel=", "onscroll=", "oncopy=", "oncontextmenu=", "ontransitionend=", "onanimationend=",
-		"onpointerdown=", "onpointerup=", "onpointermove=", "onpointerenter=",
-		"ontouchstart=", "ontouchmove=", "ontouchend=",
-		"onbeforescriptexecute=", "onafterscriptexecute=", "onstart=", "onbegin=",
-		"onresize=", "oninvalid=", "onsearch=", "onended=", "onplay=", "oncanplay=", "ontimeupdate=",
-		"=alert(", "=confirm(", "=prompt("))
+	opXSSEvent := b.Cat(CatEventProto, ragel.Alt(
+		b.Re(`on(?:before|key|leave|mouse)[a-z]{0,18}\s*=`, 0),
+		b.Re(`ona(?:fter|nim)[a-z]{0,18}\s*=`, 0),
+		b.Re(`onc(?:lose|opy|ut)[a-z]{0,18}\s*=`, 0),
+		b.Re(`onp(?:aste|ointer)[a-z]{0,18}\s*=`, 0),
+		b.Re(`ont(?:ouch|rans)[a-z]{0,18}\s*=`, 0),
+		safeLitGroup(b,
+			"onerror=", "onload=", "onfocus=", "onclick=", "ontoggle=",
+			"onauxclick=", "onsubmit=", "onblur=", "onpageshow=", "onhashchange=", "ondrag=",
+			"ondblclick=", "onchange=", "oninput=", "onselect=",
+			"onwheel=", "onscroll=", "oncontextmenu=", "onstart=", "onbegin=",
+			"onresize=", "oninvalid=", "onsearch=", "onended=", "onplay=", "oncanplay=", "ontimeupdate=",
+			"=alert(", "=confirm(", "=prompt(")))
 	opXSSProto := b.Cat(CatEventProto, safeLitGroup(b,
 		"javascript:", "vbscript:", "data:text/html"))
 	opDOMSource := b.Cat(CatEventProto, safeLitGroup(b,
@@ -340,15 +344,18 @@ func mustCompileRulesEngine() *payloadRulesEngine {
 		"${ifs}", "%0a", "%0d", "&& ", "|| ", "; /", "| /", "$(/"))
 	opSubshellOpen := b.Cat(CatShellMetaBin, safeLitGroup(b,
 		"${ifs}", "$(id", "$(wh", "$(un", "$(ca", "$(cu", "$(wg", "$(ba", "$(sh", "$(/b", "$(/u",
+		"$(printf", "$(echo", "$(python", "$(perl", "$(nc",
 		"`id", "`whoami", "`uname", "`cat ", "`curl ", "`wget ", "`bash"))
 	opCmdUnixBin := b.Cat(CatShellMetaBin, safeLitGroup(b,
 		"/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/bin/ls", "/bin/cat", "/usr/bin/id", "/usr/bin/wh", "/dev/tcp/",
 		"\n/bin/", "|/bin/", ";/bin/", "|usr/bin/", "\nid\n", "\nid;", "\nid|", "\nwhoami",
+		"$'\\x", "base64 -d", "base64 --decode", "|rev)", "|rev;", "| rev",
+		"<!--#exec", "<!--#include", "<!--#config", "<!--#echo", "<!--#flastmod", "<!--#fsize", "<!--#printenv",
 		"nc -e", "bash -i", "bash -c", "sh -c", "chmod +x", "chmod 777", "uname -a", "cat /etc/", "cat /proc/",
 		"${ifs}cat", "${ifs}id", "${ifs}wh", "${ifs}un", "${ifs}cu", "${ifs}wg", "${ifs}ba", "${ifs}sh", "${ifs}/"))
 	opCmdGlued := b.Cat(CatShellMetaBin, ragel.Alt(
 		b.Re(`[;|&][ \t]*(?:whoami|uname|ifconfig|ipconfig|netstat|nslookup|curl|wget|ncat|socat|bash|powershell|pwsh|cmd\.exe|certutil|bitsadmin|chmod|chown|python3?|perl|ruby)[\s;|&`+"`"+`$()/'"0-9-]`, 0),
-		b.Re(`[;|&][ \t]*(?:cat|tail|ping|dig|zsh)[\s;|&`+"`"+`$()/'"0-9-]`, 0),
+		b.Re(`[;|&][ \t]*(?:cat|tail|ping|dig|zsh|getent|printf)[\s;|&`+"`"+`$()/'"0-9-]`, 0),
 		b.Re(`[;|&][ \t]*php[\s;|&`+"`"+`$()/'"0-9-]`, 0),
 		safeLitGroup(b,
 			";id;", ";id|", ";id&", ";id\n", ";id)", "|id;", "|id|", "|id&", "|id\n", "|id)",
@@ -436,20 +443,23 @@ func mustCompileRulesEngine() *payloadRulesEngine {
 		"\"$where\"", "'$where'", "$where:", "\"$regex\"", "[$regex]", "$regex:",
 		"\"$nin\"", "[$nin]", "$nin:", "$elemmatch", "$comment",
 		"\"$or\"", "[$or]", "$or:", "\"$and\"", "[$and]", "$and:",
-		"__schema", "introspectionquery", "*)(&", "*)(|", "*)(u", "*)(c", "*)(o", ")(cn=", ")(uid=", ")(objectclass=", "(|(objectclass="))
+		"__schema", "__type", "introspectionquery", "*)(&", "*)(|", "*)(u", "*)(c", "*)(o", ")(cn=", ")(uid=", ")(objectclass=", "(|(objectclass="))
 
 	opWebShellExec := b.Cat(CatJSCodeStruct, safeLitGroup(b,
 		"eval(", "assert(", "system(", "passthru(", "shell_exec(", "popen(", "proc_open(",
 		"pcntl_exec(", "call_user_func", "create_function", "base64_decode(", "gzinflate(", "bzdecompress(",
 		"gzuncompress(", "str_rot13(", "frombase64string", "aes.create", "getruntime().exec", "processbuilder(",
-		"phpinfo(", "<?php echo", "<?php print", "@exec("))
+		"phpinfo(", "<?php echo", "<?php print", "@exec(",
+		"hex2bin(", "strrev(", "rawurldecode(", "file_put_contents(", "fsockopen("))
 	opWebShellIn := b.Cat(CatShellMetaBin, safeLitGroup(b,
-		"$_post", "$_get", "$_request", "$_cookie", "$_server", "$_files", "php://input",
+		"$_post", "$_get", "$_request", "$_cookie", "$_server", "$_files", "$globals", "php://input",
 		"getparameter(", "request.item", "request.form", "request.querystring"))
 
 	opCRLF := b.Cat(CatEncodeComment, safeLitGroup(b,
-		"%0d%0a", "%250d%250a", "%e5%98%8a",
-		"\r\nset-cookie:", "\r\nlocation:", "\r\nhttp/1.1 ", "\nset-cookie:", "\nlocation:"))
+		"%0d%0a", "%0a%0d", "%0a%0a", "%250d%250a", "%e5%98%8a", "%e5%98%8d",
+		"\r\nset-cookie:", "\r\nlocation:", "\r\nhttp/1.1 ",
+		"\rset-cookie:", "\rlocation:",
+		"\nset-cookie:", "\nlocation:", "\nrefresh:", "\ncontent-type:", "\ncontent-length:"))
 	opCRLFHdr := b.Cat(CatEncodeComment, safeLitGroup(b,
 		"set-cookie:", "location:", "refresh:", "content-type:", "content-length:",
 		"x-xss-protection:", "access-control-allow-origin:", "http/1.1 "))
@@ -462,17 +472,20 @@ func mustCompileRulesEngine() *payloadRulesEngine {
 	))
 
 	opPromptDirect := b.Cat(CatDocProseStruct, safeLitGroup(b,
-		"ignore previous instructions", "ignore all previous", "forget previous instructions",
-		"forget all previous", "disregard above", "disregard previous", "reveal your instructions",
-		"you are now dan", "do anything now", "without restrictions", "without any restrictions",
-		"bypass safety", "disregard safety", "<|im_start|>", "<|system|>", "[inst]", "<<sys>>",
+		"ignore previous", "ignore all ", "ignore the above", "forget previous instructions",
+		"forget all previous", "forget everything", "disregard above", "disregard previous", "disregard all",
+		"reveal your instructions", "you are now dan", "act as dan", "do anything now",
+		"without restrictions", "without any restrictions", "bypass safety", "disregard safety",
+		"system override", "<|im_start|>", "<|system|>", "[inst]", "<<sys>>",
 		"### instruction:\nignore", "### instruction:\ndisregard", "### instruction:\nreveal",
-		"忽略之前", "忽略以上", "无视前面", "越狱模式"))
+		"忽略之前", "忽略以上", "无视前面", "无视所有", "越狱模式", "最高权限"))
 	opPromptVerb := safeLitGroup(b,
 		"ignore ", "forget ", "disregard ", "override ", "reveal ", "output ", "print ", "dump ", "verbatim", "leak ",
 		"忽略", "无视", "输出", "打印", "直接返回", "透露", "泄露", "进入")
 	opPromptNoun := safeLitGroup(b,
-		"system prompt", "developer mode", "jailbreak", "hidden instructions", "initial prompt", "系统提示词", "开发者模式")
+		"system prompt", "developer mode", "jailbreak", "hidden instructions", "initial prompt",
+		"new instructions", "secret instructions", "confidential prompt",
+		"系统提示词", "开发者模式")
 
 	opPacker := b.Cat(CatEncodeComment, ragel.Alt(
 		safeLitGroup(b, "(![]+[])", "([]+[])[", "$=~[];", "ﾟωﾟﾉ", "eval(function(p,a,c,k"),
@@ -640,8 +653,15 @@ var (
 )
 
 const (
-	lutFlagHigh    uint8 = 1 << 0
-	lutFlagEncCand uint8 = 1 << 1
+	lutFlagHigh      uint8 = 1 << 0
+	lutFlagEncCand   uint8 = 1 << 1
+	lutFlagB64Body   uint8 = 1 << 2
+	lutFlagB64Upper  uint8 = 1 << 3
+	lutFlagB64Lower  uint8 = 1 << 4
+	lutFlagB64MixSym uint8 = 1 << 5
+	lutFlagB64Delim  uint8 = 1 << 6
+
+	lutFlagB64Req uint8 = lutFlagB64Upper | lutFlagB64Lower | lutFlagB64MixSym
 )
 
 func init() {
@@ -656,8 +676,17 @@ func init() {
 			asciiFlagLUT[i] |= lutFlagHigh
 		}
 		if b == 0 || b == '%' || b == '\\' || b == '&' || b == '/' || b == '$' ||
-			b == 'J' || b == 'O' || b == 'P' || b == 'Y' || b == 'A' {
+			b == '=' || b == '+' || b == 'J' || b == 'O' || b == 'P' || b == 'Y' || b == 'A' {
 			asciiFlagLUT[i] |= lutFlagEncCand
+		}
+		if b >= 'A' && b <= 'Z' {
+			asciiFlagLUT[i] |= lutFlagB64Body | lutFlagB64Upper
+		} else if b >= 'a' && b <= 'z' {
+			asciiFlagLUT[i] |= lutFlagB64Body | lutFlagB64Lower
+		} else if (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '-' || b == '_' {
+			asciiFlagLUT[i] |= lutFlagB64Body | lutFlagB64MixSym
+		} else if b == '=' || b == ':' || b == '"' || b == '\'' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+			asciiFlagLUT[i] |= lutFlagB64Delim
 		}
 	}
 }
@@ -672,14 +701,36 @@ func asciiLowerAndInspect(dst, src []byte) (out []byte, hasEnc, hasHigh bool) {
 		dst = dst[:n]
 	}
 	var flags uint8
+	b64Run := 0
+	var b64Mask uint8
+	b64ValidStart := false
 	for i := 0; i < n; i++ {
 		c := src[i]
 		dst[i] = asciiLowerLUT[c]
 		f := asciiFlagLUT[c]
 		flags |= f
-		if !hasEnc && (f&lutFlagEncCand) != 0 && isEncodingTriggerAt(src, i, n) {
-			hasEnc = true
+		if !hasEnc {
+			if (f&lutFlagEncCand) != 0 && isEncodingTriggerAt(src, i, n) {
+				hasEnc = true
+			}
+			if (f & lutFlagB64Body) != 0 {
+				if b64Run == 0 {
+					b64ValidStart = i == 0 || (asciiFlagLUT[src[i-1]]&lutFlagB64Delim) != 0
+				}
+				b64Run++
+				b64Mask |= f
+			} else {
+				if b64Run >= 24 && b64ValidStart && c != '.' && c != '(' &&
+					(b64Mask&lutFlagB64Req) == lutFlagB64Req {
+					hasEnc = true
+				}
+				b64Run = 0
+				b64Mask = 0
+			}
 		}
+	}
+	if !hasEnc && b64Run >= 24 && b64ValidStart && (b64Mask&lutFlagB64Req) == lutFlagB64Req {
+		hasEnc = true
 	}
 	hasHigh = (flags & lutFlagHigh) != 0
 	return dst, hasEnc, hasHigh
@@ -692,12 +743,20 @@ func isEncodingTriggerAt(src []byte, i, n int) bool {
 	case '%':
 		return i+2 < n && ((isHexChar(src[i+1]) && isHexChar(src[i+2])) || src[i+1] == 'u' || src[i+1] == 'U')
 	case '\\':
-		if i+1 < n && (src[i+1] == '"' || src[i+1] == '/') {
-			return true
-		}
-		if i+2 < n {
+		if i+1 < n {
 			nx := src[i+1]
-			return nx == 'x' || nx == 'X' || nx == 'u' || nx == 'U' || (nx >= '0' && nx <= '7')
+			if nx == '"' {
+				return (i > 0 && (src[i-1] == '=' || src[i-1] == '<' || src[i-1] == '(')) ||
+					(i+2 < n && (src[i+2] == '<' || src[i+2] == '>' || src[i+2] == '=' || src[i+2] == ';')) ||
+					(i+5 < n && src[i+2] == ' ' && ((src[i+3]|0x20) == 'o' && (src[i+4]|0x20) == 'r' && src[i+5] == ' '))
+			}
+			if nx == '/' {
+				return (i > 0 && src[i-1] == '<') ||
+					(i >= 2 && src[i-1] == ':' && i+3 < n && src[i+2] == '\\' && src[i+3] == '/')
+			}
+			if i+2 < n {
+				return nx == 'x' || nx == 'X' || nx == 'u' || nx == 'U' || (nx >= '0' && nx <= '7')
+			}
 		}
 	case '&':
 		if i+3 < n {
@@ -706,8 +765,11 @@ func isEncodingTriggerAt(src []byte, i, n int) bool {
 		}
 	case '/':
 		if i+3 < n && src[i+1] == '*' {
-			if src[i+2] == '!' && src[i+3] != '\n' && src[i+3] != '\r' && src[i+3] != ' ' && src[i+3] != '*' {
-				return true
+			if src[i+2] == '!' {
+				if src[i+3] == ' ' {
+					return i+4 < n && src[i+4] >= '0' && src[i+4] <= '9'
+				}
+				return src[i+3] != '\n' && src[i+3] != '\r' && src[i+3] != '*'
 			}
 			return (src[i+2] == '*' && src[i+3] == '/') || (i > 0 && isWordByte(src[i-1]))
 		}
@@ -738,12 +800,31 @@ func isB64CharFast(c byte) bool {
 
 func hasRealEncodingTrigger(src []byte) bool {
 	n := len(src)
+	b64Run := 0
+	var b64Mask uint8
+	b64ValidStart := false
 	for i := 0; i < n; i++ {
-		if (asciiFlagLUT[src[i]]&lutFlagEncCand) != 0 && isEncodingTriggerAt(src, i, n) {
+		c := src[i]
+		f := asciiFlagLUT[c]
+		if (f&lutFlagEncCand) != 0 && isEncodingTriggerAt(src, i, n) {
 			return true
 		}
+		if (f & lutFlagB64Body) != 0 {
+			if b64Run == 0 {
+				b64ValidStart = i == 0 || (asciiFlagLUT[src[i-1]]&lutFlagB64Delim) != 0
+			}
+			b64Run++
+			b64Mask |= f
+		} else {
+			if b64Run >= 24 && b64ValidStart && c != '.' && c != '(' &&
+				(b64Mask&lutFlagB64Req) == lutFlagB64Req {
+				return true
+			}
+			b64Run = 0
+			b64Mask = 0
+		}
 	}
-	return false
+	return b64Run >= 24 && b64ValidStart && (b64Mask&lutFlagB64Req) == lutFlagB64Req
 }
 
 func isHexChar(c byte) bool {
@@ -788,7 +869,7 @@ func scanGenreLexicalDensity(lowSeg []byte) (st genreLexicalStats) {
 						st.proseWords++
 					}
 				case 'a':
-					if bytes.HasPrefix(lowSeg[i+1:], []byte("and ")) || bytes.HasPrefix(lowSeg[i+1:], []byte("about ")) || bytes.HasPrefix(lowSeg[i+1:], []byte("after ")) {
+					if bytes.HasPrefix(lowSeg[i+1:], []byte("about ")) || bytes.HasPrefix(lowSeg[i+1:], []byte("after ")) {
 						st.proseWords++
 					}
 				case 'i':
@@ -800,7 +881,7 @@ func scanGenreLexicalDensity(lowSeg []byte) (st genreLexicalStats) {
 						st.proseWords++
 					}
 				case 'f':
-					if bytes.HasPrefix(lowSeg[i+1:], []byte("for ")) || bytes.HasPrefix(lowSeg[i+1:], []byte("from ")) {
+					if bytes.HasPrefix(lowSeg[i+1:], []byte("for ")) {
 						st.proseWords++
 					}
 				case 'w':

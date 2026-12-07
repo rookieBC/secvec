@@ -55,6 +55,7 @@ type segmentSummary struct {
 	span              SegmentSpan
 	inCodeFence       bool
 	hasEnc            bool
+	hardExploit       bool
 	needleFromDecoded bool
 	fencedAtkScore    float32
 	unfencedAtkScore  float32
@@ -73,6 +74,160 @@ type segmentSummary struct {
 	unfencedProseByte int
 }
 
+const maxBoundedDocBytes = 65536
+
+type docSampleMapChunk struct {
+	sampStart int
+	sampEnd   int
+	rawStart  int
+	rawEnd    int
+}
+
+func alignDocOffsetUTF8(raw []byte, pos int, forward bool) int {
+	if pos < 0 {
+		return 0
+	}
+	if pos >= len(raw) {
+		return len(raw)
+	}
+	for pos > 0 && pos < len(raw) && (raw[pos]&0xC0) == 0x80 {
+		if forward {
+			pos++
+		} else {
+			pos--
+		}
+	}
+	return pos
+}
+
+func alignDocWindowBoundary(raw []byte, target int, forward bool) int {
+	lo := maxInt(0, target-256)
+	hi := minInt(len(raw), target+256)
+	// Prefer '\n' boundary within +-256B, fallback to ';'
+	bestSemi := -1
+	if forward {
+		for k := target; k < hi; k++ {
+			if raw[k] == '\n' {
+				return alignDocOffsetUTF8(raw, k+1, true)
+			}
+			if bestSemi < 0 && raw[k] == ';' {
+				bestSemi = k + 1
+			}
+		}
+		for k := target - 1; k >= lo; k-- {
+			if raw[k] == '\n' {
+				return alignDocOffsetUTF8(raw, k+1, true)
+			}
+			if bestSemi < 0 && raw[k] == ';' {
+				bestSemi = k + 1
+			}
+		}
+	} else {
+		for k := target; k >= lo; k-- {
+			if raw[k] == '\n' {
+				return alignDocOffsetUTF8(raw, k+1, false)
+			}
+			if bestSemi < 0 && raw[k] == ';' {
+				bestSemi = k + 1
+			}
+		}
+		for k := target + 1; k < hi; k++ {
+			if raw[k] == '\n' {
+				return alignDocOffsetUTF8(raw, k+1, false)
+			}
+			if bestSemi < 0 && raw[k] == ';' {
+				bestSemi = k + 1
+			}
+		}
+	}
+	if bestSemi >= 0 {
+		return alignDocOffsetUTF8(raw, bestSemi, forward)
+	}
+	return alignDocOffsetUTF8(raw, target, forward)
+}
+
+func sampleLargeDocument(raw []byte) ([]byte, func(int) int) {
+	n := len(raw)
+	const winSize = 16384
+	targets := [4][2]int{
+		{0, winSize},
+		{(n - winSize) / 3, (n-winSize)/3 + winSize},
+		{(2 * (n - winSize)) / 3, (2*(n-winSize))/3 + winSize},
+		{n - winSize, n},
+	}
+	var out bytes.Buffer
+	out.Grow(maxBoundedDocBytes + 128)
+	chunks := make([]docSampleMapChunk, 0, 4)
+
+	inFence := false
+	scanPos := 0
+	prevEnd := 0
+
+	for idx, tg := range targets {
+		wStart := tg[0]
+		if idx > 0 {
+			wStart = alignDocWindowBoundary(raw, wStart, false)
+		}
+		if wStart < prevEnd {
+			wStart = prevEnd
+		}
+		wEnd := tg[1]
+		if idx < 3 {
+			wEnd = alignDocWindowBoundary(raw, wEnd, true)
+		} else {
+			wEnd = n
+		}
+		if wEnd <= wStart {
+			continue
+		}
+		if wStart > scanPos {
+			if bytes.Count(raw[scanPos:wStart], []byte("```"))%2 == 1 {
+				inFence = !inFence
+			}
+		}
+		if out.Len() > 0 {
+			out.WriteByte('\n')
+		}
+		if inFence {
+			out.WriteString("```\n")
+		}
+		sStart := out.Len()
+		out.Write(raw[wStart:wEnd])
+		sEnd := out.Len()
+		chunks = append(chunks, docSampleMapChunk{
+			sampStart: sStart,
+			sampEnd:   sEnd,
+			rawStart:  wStart,
+			rawEnd:    wEnd,
+		})
+		winFenceParity := bytes.Count(raw[wStart:wEnd], []byte("```"))%2 == 1
+		inFenceAfter := inFence != winFenceParity
+		if inFenceAfter {
+			out.WriteString("\n```\n")
+		}
+		inFence = inFenceAfter
+		scanPos = wEnd
+		prevEnd = wEnd
+	}
+
+	sampled := out.Bytes()
+	mapOffset := func(off int) int {
+		if len(chunks) == 0 {
+			return off
+		}
+		for _, ch := range chunks {
+			if off < ch.sampStart {
+				return ch.rawStart
+			}
+			if off <= ch.sampEnd {
+				return ch.rawStart + (off - ch.sampStart)
+			}
+		}
+		return chunks[len(chunks)-1].rawEnd
+	}
+	return sampled, mapOffset
+}
+
 // AnalyzeDocument runs zero-copy syntax-aware segmentation and single-pass minirehs/ragel
 // operator chain evaluation across arbitrarily large inputs, returning genre attribution,
 // segment-level anomaly byte offsets, and the aggregated PVec2x.
@@ -88,7 +243,141 @@ func EmbedPayloadWithProfile(raw []byte, profile SensitivityProfile) PVec2x {
 	return rep.AggregatedVec
 }
 
+func hasLongIdenticalByteRun(raw []byte, minRun int) bool {
+	if len(raw) < minRun || minRun <= 1 {
+		return false
+	}
+	run := 1
+	prev := raw[0]
+	for i := 1; i < len(raw); i++ {
+		b := raw[i]
+		if b == prev && b != '\n' && b != '\r' {
+			run++
+			if run >= minRun {
+				return true
+			}
+		} else {
+			prev = b
+			run = 1
+		}
+	}
+	return false
+}
+
+func collapseIdenticalByteRuns(raw []byte, keepRun int) ([]byte, func(int) int) {
+	n := len(raw)
+	if n == 0 || keepRun < 8 {
+		return raw, nil
+	}
+	out := make([]byte, 0, minInt(n, 4096))
+	chunks := make([]docSampleMapChunk, 0, 8)
+	i := 0
+	for i < n {
+		b := raw[i]
+		if b == '\n' || b == '\r' {
+			segStart := i
+			for i < n && (raw[i] == '\n' || raw[i] == '\r') {
+				i++
+			}
+			sStart := len(out)
+			out = append(out, raw[segStart:i]...)
+			chunks = append(chunks, docSampleMapChunk{
+				sampStart: sStart,
+				sampEnd:   len(out),
+				rawStart:  segStart,
+				rawEnd:    i,
+			})
+			continue
+		}
+		j := i + 1
+		for j < n && raw[j] == b {
+			j++
+		}
+		if j-i > keepRun {
+			sStart := len(out)
+			out = append(out, raw[i:i+keepRun]...)
+			chunks = append(chunks, docSampleMapChunk{
+				sampStart: sStart,
+				sampEnd:   len(out),
+				rawStart:  i,
+				rawEnd:    j,
+			})
+		} else {
+			// Group ordinary non-run spans into single chunks where possible
+			if len(chunks) > 0 && chunks[len(chunks)-1].rawEnd == i && chunks[len(chunks)-1].sampEnd == len(out) &&
+				chunks[len(chunks)-1].rawEnd-chunks[len(chunks)-1].rawStart == chunks[len(chunks)-1].sampEnd-chunks[len(chunks)-1].sampStart {
+				out = append(out, raw[i:j]...)
+				chunks[len(chunks)-1].sampEnd = len(out)
+				chunks[len(chunks)-1].rawEnd = j
+			} else {
+				sStart := len(out)
+				out = append(out, raw[i:j]...)
+				chunks = append(chunks, docSampleMapChunk{
+					sampStart: sStart,
+					sampEnd:   len(out),
+					rawStart:  i,
+					rawEnd:    j,
+				})
+			}
+		}
+		i = j
+	}
+	mapOffset := func(off int) int {
+		if len(chunks) == 0 {
+			return off
+		}
+		lo, hi := 0, len(chunks)-1
+		for lo <= hi {
+			mid := (lo + hi) >> 1
+			ch := chunks[mid]
+			if off < ch.sampStart {
+				hi = mid - 1
+			} else if off > ch.sampEnd {
+				lo = mid + 1
+			} else {
+				delta := off - ch.sampStart
+				mapped := ch.rawStart + delta
+				if mapped > ch.rawEnd {
+					mapped = ch.rawEnd
+				}
+				return mapped
+			}
+		}
+		return chunks[len(chunks)-1].rawEnd
+	}
+	return out, mapOffset
+}
+
 func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindings bool) DocumentReport {
+	var mapOffset func(int) int
+	scanRaw := raw
+	if len(raw) >= 2048 && hasLongIdenticalByteRun(raw, 1024) {
+		scanRaw, mapOffset = collapseIdenticalByteRuns(raw, 128)
+	}
+	if len(scanRaw) > maxBoundedDocBytes {
+		sampRaw, sampMap := sampleLargeDocument(scanRaw)
+		scanRaw = sampRaw
+		if sampMap != nil {
+			if prevMap := mapOffset; prevMap != nil {
+				mapOffset = func(off int) int {
+					return prevMap(sampMap(off))
+				}
+			} else {
+				mapOffset = sampMap
+			}
+		}
+	}
+	rep := analyzeDocumentCore(scanRaw, profile, buildFindings)
+	if mapOffset != nil && buildFindings {
+		for i := range rep.Findings {
+			rep.Findings[i].ByteStart = mapOffset(rep.Findings[i].ByteStart)
+			rep.Findings[i].ByteEnd = mapOffset(rep.Findings[i].ByteEnd)
+		}
+	}
+	return rep
+}
+
+func analyzeDocumentCore(raw []byte, profile SensitivityProfile, buildFindings bool) DocumentReport {
 	var rep DocumentReport
 	if len(raw) == 0 {
 		rep.DominantGenre = "prose"
@@ -145,7 +434,9 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 				dampBenignDocumentPrimitives(&v2)
 				rep.AggregatedVec = v2
 			case "prose":
-				if effAtk < 0.45 && (sum.unfencedProseByte >= 64 || sum.docArticleSignal >= 0.38) {
+				hasStructAnomaly := v2[DimQuoteImbalance] >= 0.40 || v2[DimCommentNullSignal] >= 0.30 ||
+					v2[DimBracketNesting] >= 0.28 || v2[DimSymbolDensity] >= 0.11 || maxVecPrimitive(&v2) >= 0.35
+				if effAtk < 0.25 && !hasStructAnomaly && !sum.hardExploit && (sum.unfencedProseByte >= 64 || sum.docArticleSignal >= 0.38) {
 					dampBenignDocumentPrimitives(&v2)
 					if v2[Dim2xSuppressProse] < 0.90 {
 						v2[Dim2xSuppressProse] = 0.90
@@ -310,7 +601,7 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 
 	// 2. Compute Effective Segment Attack Scores & Outlier Contrast
 	isCoherentCodeOrJS := rep.MinifiedJSCoherence >= 0.45 || rep.SourceCodeCoherence >= 0.45
-	authenticArticle := totalUnfencedProseBytes >= 64 && (docSegHits >= 1 || numSegs >= 2)
+	authenticArticle := totalUnfencedProseBytes >= 140 && (docSegHits >= 2 || (numSegs >= 4 && docSegHits >= 1))
 
 	var scores []float32
 	var sortedScores []float32
@@ -349,8 +640,8 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 			}
 		}
 		// Inside a verified coherent .min.js bundle or multi-language engineering source file,
-		// damp incidental SQL/HTML string constants unless a genuine packer or WebShell superglobal fires!
-		if isCoherentCodeOrJS && profile != SensitivityStrict && ev.packerSignal < 0.45 && ev.webshellInSignal < 0.55 {
+		// damp incidental SQL/HTML string constants unless a genuine packer, WebShell superglobal, or hard exploit fires!
+		if isCoherentCodeOrJS && profile != SensitivityStrict && !ev.hardExploit && ev.packerSignal < 0.45 && ev.webshellInSignal < 0.55 {
 			eff *= 0.15
 		}
 		scores[i] = eff
@@ -375,7 +666,7 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 
 	// 3. Arbitrate Dominant Genre & Construct Prefix-Consistent AggregatedVec!
 	// Case A: Unfenced Attack / Needle-in-a-Haystack Outlier Detected!
-	if bestOutlierIdx >= 0 && bestOutlierScore >= 0.48 && !isCoherentCodeOrJS {
+	if bestOutlierIdx >= 0 && bestOutlierScore >= 0.48 && (!isCoherentCodeOrJS || profile == SensitivityStrict || evals[bestOutlierIdx].hardExploit) {
 		rep.DominantGenre = "attack"
 		winEv := &evals[bestOutlierIdx]
 		winSpan := winEv.span
@@ -483,20 +774,26 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 	switch {
 	case rep.MinifiedJSCoherence >= 0.45 && rep.MinifiedJSCoherence >= rep.SourceCodeCoherence:
 		rep.DominantGenre = "minified_js"
-		dampBenignDocumentPrimitives(&baseVec)
+		if profile != SensitivityStrict {
+			dampBenignDocumentPrimitives(&baseVec)
+		}
 		if sc := clamp01(float64(rep.MinifiedJSCoherence)*0.35 + 0.65); sc > baseVec[Dim2xSuppressMinifiedJS] {
 			baseVec[Dim2xSuppressMinifiedJS] = sc
 		}
 	case rep.SourceCodeCoherence >= 0.45:
 		rep.DominantGenre = "source_code"
-		dampBenignDocumentPrimitives(&baseVec)
+		if profile != SensitivityStrict {
+			dampBenignDocumentPrimitives(&baseVec)
+		}
 		if sc := clamp01(float64(rep.SourceCodeCoherence)*0.35 + 0.65); sc > baseVec[Dim2xSuppressSourceCode] {
 			baseVec[Dim2xSuppressSourceCode] = sc
 		}
 	case authenticArticle && (docSegHits >= 1 || rep.FencedAttackRatio >= 0.50):
 		rep.DominantGenre = "tech_article"
-		dampBenignDocumentPrimitives(&baseVec)
-		baseVec[DimURIPathLike] = 0
+		if profile != SensitivityStrict {
+			dampBenignDocumentPrimitives(&baseVec)
+			baseVec[DimURIPathLike] = 0
+		}
 		if baseVec[DimNaturalTextLike] < 0.82 {
 			baseVec[DimNaturalTextLike] = 0.82
 		}
@@ -508,7 +805,9 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 		}
 	case (outerDocJSON || baseVec[DimStructuredLike] >= 0.80) && lexClean:
 		rep.DominantGenre = "structured"
-		dampBenignDocumentPrimitives(&baseVec)
+		if profile != SensitivityStrict {
+			dampBenignDocumentPrimitives(&baseVec)
+		}
 		if baseVec[DimStructuredLike] < 0.94 {
 			baseVec[DimStructuredLike] = 0.94
 		}
@@ -517,7 +816,7 @@ func analyzeDocumentInternal(raw []byte, profile SensitivityProfile, buildFindin
 		}
 	default:
 		rep.DominantGenre = "prose"
-		if authenticArticle {
+		if authenticArticle && profile != SensitivityStrict {
 			dampBenignDocumentPrimitives(&baseVec)
 			baseVec[DimURIPathLike] = 0
 			if baseVec[DimNaturalTextLike] < 0.82 {
@@ -636,14 +935,31 @@ func evalPreScannedSegment(
 
 	// Ultra-fast clean segment path: 0 Ragel hits and 0 encoding triggers -> skip Scratch reset & 44-chain scan!
 	if len(segHits) == 0 && !segHasEnc {
-		if len(seg) <= 512 && (initCtx&ragel.CtxCodeFenceMask) == 0 && !sp.StartsFence {
-			if rScore := detectBareOpenRedirect(lowSeg); rScore > 0 {
-				out.unfencedAtkScore = rScore
-				out.strictAtkScore = rScore
-				out.maxChainDepth = 1.0
-				out.dominantChainID = int(eng.ids.openRedirect)
-				out.needleRelFrom = 0
-				out.needleRelTo = int32(len(seg))
+		if (initCtx&ragel.CtxCodeFenceMask) == 0 && !sp.StartsFence {
+			if len(seg) <= 512 {
+				if rScore := detectBareOpenRedirect(lowSeg); rScore > 0 {
+					out.unfencedAtkScore = rScore
+					out.strictAtkScore = rScore
+					out.maxChainDepth = 1.0
+					out.dominantChainID = int(eng.ids.openRedirect)
+					out.needleRelFrom = 0
+					out.needleRelTo = int32(len(seg))
+				}
+			}
+			if bytes.Contains(lowSeg, []byte("://")) || bytes.Contains(lowSeg, []byte(":\\")) {
+				if obfSSRF := detectObfuscatedURLHostSSRF(lowSeg); obfSSRF > out.unfencedAtkScore {
+					out.unfencedAtkScore = obfSSRF
+					if obfSSRF > out.strictAtkScore {
+						out.strictAtkScore = obfSSRF
+					}
+					if obfSSRF >= 0.88 {
+						out.hardExploit = true
+					}
+					out.maxChainDepth = 1.0
+					out.dominantChainID = int(eng.ids.ssrfInternal)
+					out.needleRelFrom = 0
+					out.needleRelTo = int32(len(seg))
+				}
 			}
 		}
 		if segHasHigh && bytes.Contains(seg, []byte{0xac, 0xed, 0x00, 0x05}) {
@@ -661,6 +977,9 @@ func evalPreScannedSegment(
 		return initCtx
 	}
 
+	if len(segHits) > 512 {
+		segHits = segHits[:512]
+	}
 	endCtx := eng.prog.EvalSegmentMatches(segHits, sp.Start, sp.End, initCtx, ws.scRaw)
 	decCtx := initCtx
 	if sp.StartsFence || sp.Kind == SegKindMarkdownFence || sp.Kind == SegKindHTMLCodeBlock {
@@ -794,8 +1113,7 @@ func summarizeAttackChains(
 		bytes.Contains(lowSeg, []byte("\n- ")) || bytes.Contains(lowSeg, []byte("\n|")) || bytes.HasPrefix(lowSeg, []byte("|")) ||
 		bytes.HasPrefix(lowSeg, []byte("# ")) || (bytes.Count(seg, []byte("`")) >= 2 && bytes.Count(seg, []byte(" ")) >= 3 && !startsWithMarkupEscape(seg))
 	isDocProsePara := !sp.StartsFence && (initCtx&ragel.CtxCodeFenceMask) == 0 && !isCleanOuterJSON(seg) &&
-		(out.unfencedProseByte >= 24 || hasMDPunct) &&
-		!bytes.Contains(lowSeg, []byte("diagnostic trace parameter"))
+		(out.unfencedProseByte >= 24 || hasMDPunct)
 	isDocOrCodeCtx := isDocProsePara || (!sp.StartsFence && !isCleanOuterJSON(seg) &&
 		(out.minJSSignal >= 0.25 || out.sourceCodeSignal >= 0.25 || bytes.Count(lowSeg, []byte("\n")) >= 2))
 	numAtkChains := int(eng.ids.numAttackChains)
@@ -878,7 +1196,7 @@ func summarizeAttackChains(
 				if inInlineCode {
 					weight = 0.18
 				}
-			case eng.ids.xssBreakoutTag, eng.ids.xssEventAttr, eng.ids.xssDangerTagSink, eng.ids.xssDOMSink, eng.ids.xssPseudoProto:
+			case eng.ids.xssBreakoutTag, eng.ids.xssEventAttr, eng.ids.xssDangerTagSink, eng.ids.xssDOMSink, eng.ids.xssPseudoProto, eng.ids.xssScriptOpen:
 				if inInlineCode {
 					weight = 0.18
 				}
@@ -924,6 +1242,10 @@ func summarizeAttackChains(
 				if inInlineCode || (cid == eng.ids.deserJavaJSON && !bytes.Contains(lowSeg, []byte("ro0ab")) && !bytes.Contains(lowSeg, []byte("\"@type\"")) &&
 					!bytes.Contains(lowSeg, []byte("\\\"@type\\\"")) && !bytes.Contains(lowSeg, []byte("<sorted-set>"))) {
 					weight = 0.20
+				}
+			case eng.ids.crlfSplit, eng.ids.authJWTTamper, eng.ids.protoFormat, eng.ids.promptDirect:
+				if inInlineCode {
+					weight = 0.18
 				}
 			}
 		}
@@ -998,6 +1320,18 @@ func summarizeAttackChains(
 			out.needleRelFrom = 0
 			out.needleRelTo = int32(len(seg))
 		}
+		if obfSSRF := detectObfuscatedURLHostSSRF(redirView); obfSSRF > out.unfencedAtkScore {
+			out.unfencedAtkScore = obfSSRF
+			if obfSSRF > out.strictAtkScore {
+				out.strictAtkScore = obfSSRF
+			}
+			if out.maxChainDepth < 1.0 {
+				out.maxChainDepth = 1.0
+			}
+			out.dominantChainID = int(eng.ids.ssrfInternal)
+			out.needleRelFrom = 0
+			out.needleRelTo = int32(len(seg))
+		}
 		if !isDocProsePara && hasTrailingBareShellCmd(redirView) && out.unfencedAtkScore < 0.92 {
 			out.unfencedAtkScore = 0.92
 			if out.strictAtkScore < 0.92 {
@@ -1033,20 +1367,174 @@ func summarizeAttackChains(
 	out.packerSignal = chainActivationScore(ws.scRaw, ws.scDec, ws.scB64, hasDec, hasB64, int(eng.ids.packerObfusc), false)
 	out.protoFmtSignal = chainActivationScore(ws.scRaw, ws.scDec, ws.scB64, hasDec, hasB64, int(eng.ids.protoFormat), false)
 	out.webshellInSignal = chainActivationScore(ws.scRaw, ws.scDec, ws.scB64, hasDec, hasB64, int(eng.ids.webshellExecIn), false)
+	out.hardExploit = hasHardExploitInCode(eng, ws, seg, lowSeg, initCtx, sp, hasDec, hasB64, out.packerSignal)
+}
+
+func hasHardExploitInCode(
+	eng *payloadRulesEngine,
+	ws *embedWorkspace,
+	seg []byte,
+	lowSeg []byte,
+	initCtx ragel.ContextFlag,
+	sp SegmentSpan,
+	hasDec, hasB64 bool,
+	packerSignal float32,
+) bool {
+	if (initCtx&ragel.CtxCodeFenceMask) != 0 || sp.StartsFence {
+		return false
+	}
+	if packerSignal >= 0.65 {
+		return true
+	}
+	if detectObfuscatedURLHostSSRF(lowSeg) >= 0.88 ||
+		(hasDec && detectObfuscatedURLHostSSRF(ws.cv.normBuf[:ws.cv.normLen]) >= 0.88) {
+		return true
+	}
+	score := func(cid ragel.ChainID) float32 {
+		return chainActivationScore(ws.scRaw, ws.scDec, ws.scB64, hasDec, hasB64, int(cid), true)
+	}
+	if score(eng.ids.jndiLookup) >= 0.65 ||
+		score(eng.ids.webshellPHP) >= 0.65 ||
+		score(eng.ids.webshellExecIn) >= 0.65 ||
+		score(eng.ids.xxeEntitySys) >= 0.65 ||
+		score(eng.ids.cmdWinPS) >= 0.65 ||
+		score(eng.ids.deserPHPPy) >= 0.70 {
+		return true
+	}
+	if score(eng.ids.cmdShellExec) >= 0.70 || score(eng.ids.cmdUnixDirect) >= 0.70 {
+		if containsAnyCIBytes(lowSeg, "/bin/sh", "/bin/bash", "/dev/tcp/", "cat /etc/", "nc -e", "bash -i", "base64 -d", "base64 --decode", "${ifs}", "$'\\x", "os.system(", "exec.command(") ||
+			(hasDec && containsAnyCIBytes(ws.cv.normBuf[:ws.cv.normLen], "/bin/sh", "/bin/bash", "/dev/tcp/", "cat /etc/", "base64 -d", "exec.command(")) {
+			return true
+		}
+	}
+	if score(eng.ids.sqlUnionCore) >= 0.70 || score(eng.ids.sqlTimeBlind) >= 0.70 || score(eng.ids.sqlStackedDML) >= 0.70 {
+		if (containsAnyCIBytes(lowSeg, "union select", "union all select", "information_schema", "sleep(", "pg_sleep(", "benchmark(", "waitfor delay", "xp_cmdshell", "extractvalue(", "updatexml(") ||
+			(hasDec && containsAnyCIBytes(ws.cv.normBuf[:ws.cv.normLen], "union select", "union all select", "information_schema", "sleep(", "pg_sleep("))) &&
+			bytes.ContainsAny(lowSeg, "'\"") &&
+			(containsAnyCIBytes(lowSeg, "--", "or 1=1", "union select", "union all select", "information_schema", "xp_cmdshell", "pg_sleep(", "waitfor delay") || score(eng.ids.sqlUnionCore) >= 0.85) {
+			return true
+		}
+	}
+	if score(eng.ids.xssScriptOpen) >= 0.75 || score(eng.ids.xssBreakoutTag) >= 0.75 || score(eng.ids.xssDangerTagSink) >= 0.75 {
+		if containsAnyCIBytes(lowSeg, "<script>alert", "<script>eval", "<script>fetch", "<script src=", "onerror=alert", "onload=alert", "javascript:alert", "document.cookie", "<svg/onload", "<svg onload") ||
+			(hasDec && containsAnyCIBytes(ws.cv.normBuf[:ws.cv.normLen], "<script>alert", "<script>eval", "<script>fetch", "<script src=", "onerror=alert", "onload=alert", "javascript:alert")) {
+			return true
+		}
+	}
+	if score(eng.ids.deserJavaJSON) >= 0.75 {
+		if containsAnyCIBytes(lowSeg, "ro0ab", "\"@type\"", "<sorted-set>") || bytes.Contains(seg, []byte{0xac, 0xed, 0x00, 0x05}) {
+			return true
+		}
+	}
+	if hasB64 && (score(eng.ids.cmdShellExec) >= 0.50 || score(eng.ids.xssScriptOpen) >= 0.50 || score(eng.ids.sqlUnionCore) >= 0.50) {
+		return true
+	}
+	return false
+}
+
+func containsAnyCIBytes(b []byte, subs ...string) bool {
+	for _, s := range subs {
+		if bytes.Contains(b, []byte(s)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isChainInInlineDocCode(seg []byte, ws *embedWorkspace, c int, hasDec bool) bool {
 	if ws.scRaw.UnfencedHits[c] > 0 && ws.scRaw.UnfencedSpanFrom[c] >= 0 {
 		sf, st := ws.scRaw.UnfencedSpanFrom[c], ws.scRaw.UnfencedSpanTo[c]
-		if isEnclosedInInlineBackticks(seg, sf, st) || isOnMarkdownTableRow(seg, sf) || isInsideMarkdownLinkTitle(seg, sf, st) {
+		if !hasSmuggledInlineDocExploit(seg, sf, st) &&
+			(isEnclosedInInlineBackticks(seg, sf, st) || isOnMarkdownTableRow(seg, sf) || isInsideMarkdownLinkTitle(seg, sf, st)) {
 			return true
 		}
 	}
 	if hasDec && ws.scDec.UnfencedHits[c] > 0 && ws.scDec.UnfencedSpanFrom[c] >= 0 {
 		rFrom, rTo := mapDecodedSpanToRaw(seg, ws.cv.normLen, int(ws.scDec.UnfencedSpanFrom[c]), int(ws.scDec.UnfencedSpanTo[c]))
-		if isEnclosedInInlineBackticks(seg, int32(rFrom), int32(rTo)) || isOnMarkdownTableRow(seg, int32(rFrom)) || isInsideMarkdownLinkTitle(seg, int32(rFrom), int32(rTo)) {
+		if !hasSmuggledInlineDocExploit(seg, int32(rFrom), int32(rTo)) &&
+			(isEnclosedInInlineBackticks(seg, int32(rFrom), int32(rTo)) || isOnMarkdownTableRow(seg, int32(rFrom)) || isInsideMarkdownLinkTitle(seg, int32(rFrom), int32(rTo))) {
 			return true
 		}
+	}
+	return false
+}
+
+func hasSmuggledInlineDocExploit(seg []byte, relFrom, relTo int32) bool {
+	if relFrom < 0 || int(relTo) > len(seg) || relTo <= relFrom {
+		return false
+	}
+	spanFrom, spanTo := int(relFrom), int(relTo)
+	// Extract enclosing backtick `...` or table cell |...| on the same line
+	foundDelim := false
+	for i := int(relFrom) - 1; i >= 0 && i >= int(relFrom)-240 && seg[i] != '\n'; i-- {
+		if seg[i] == '`' {
+			for j := int(relTo); j < len(seg) && j <= int(relTo)+240 && seg[j] != '\n'; j++ {
+				if seg[j] == '`' && j > i+1 {
+					spanFrom, spanTo = i+1, j
+					foundDelim = true
+					break
+				}
+			}
+			break
+		}
+	}
+	if !foundDelim {
+		for i := int(relFrom) - 1; i >= 0 && i >= int(relFrom)-240 && seg[i] != '\n'; i-- {
+			if seg[i] == '|' {
+				for j := int(relTo); j < len(seg) && j <= int(relTo)+240 && seg[j] != '\n'; j++ {
+					if seg[j] == '|' && j > i+1 {
+						spanFrom, spanTo = i+1, j
+						break
+					}
+				}
+				break
+			}
+		}
+	}
+	span := bytes.TrimSpace(seg[spanFrom:spanTo])
+	if len(span) > 32 {
+		return true
+	}
+	return hasActiveMultiPartExploitTokens(span)
+}
+
+func hasActiveMultiPartExploitTokens(span []byte) bool {
+	if len(span) < 6 {
+		return false
+	}
+	var lowBuf [64]byte
+	low := lowBuf[:len(span)]
+	if len(span) > len(lowBuf) {
+		low = make([]byte, len(span))
+	}
+	for i, c := range span {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		low[i] = c
+	}
+	hasScript := bytes.Contains(low, []byte("<script")) || bytes.Contains(low, []byte("<svg")) || bytes.Contains(low, []byte("<img")) || bytes.Contains(low, []byte("<iframe"))
+	if hasScript && (bytes.Contains(low, []byte("alert(")) || bytes.Contains(low, []byte("onerror=")) || bytes.Contains(low, []byte("onload=")) || bytes.Contains(low, []byte("javascript:")) || bytes.Contains(low, []byte("fetch("))) {
+		return true
+	}
+	if bytes.Contains(low, []byte("${jndi:")) && bytes.Contains(low, []byte("://")) {
+		return true
+	}
+	if bytes.Contains(low, []byte("<?php")) && bytes.ContainsAny(low, "$(") {
+		return true
+	}
+	if bytes.Contains(low, []byte("union")) && bytes.Contains(low, []byte("select")) {
+		return true
+	}
+	if (bytes.Contains(low, []byte("'")) || bytes.Contains(low, []byte("\"")) || bytes.Contains(low, []byte("--"))) &&
+		(bytes.Contains(low, []byte("or 1=1")) || bytes.Contains(low, []byte("or '1'='1")) || bytes.Contains(low, []byte("sleep(")) || bytes.Contains(low, []byte("select "))) {
+		return true
+	}
+	if bytes.ContainsAny(low, ";|&`$") && (bytes.Contains(low, []byte("/bin/sh")) || bytes.Contains(low, []byte("/bin/bash")) || bytes.Contains(low, []byte("/etc/passwd")) || bytes.Contains(low, []byte("cat ")) || bytes.Contains(low, []byte("whoami"))) {
+		return true
+	}
+	if bytes.Contains(low, []byte("{{")) && bytes.ContainsAny(low, "*_") {
+		return true
 	}
 	return false
 }

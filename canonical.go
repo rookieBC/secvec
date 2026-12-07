@@ -187,6 +187,12 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 		if b == '&' && i+3 < n {
 			if dec, adv := tryDecodeHTMLEntity(src[i:]); adv > 0 {
 				cv.htmlEntCount++
+				// Strip injected control/tab/newline entities inside URI schemes (e.g. java&#x09;script:)
+				if dec < 0x20 && w > 0 && isASCIIAlphaByte(dst[w-1]) {
+					i += adv
+					changed = true
+					continue
+				}
 				dst[w] = toLowerASCII(dec)
 				w++
 				i += adv
@@ -221,9 +227,9 @@ func decodePass(src []byte, dst []byte, cv *canonicalView, pass int) (int, bool)
 				changed = true
 				continue
 			}
-			// Collapse bounded inline SQL bypass comments (<= 48B without newlines, e.g. UNION/**/SELECT)
+			// Collapse bounded single-line inline SQL bypass comments (<= 1024B without newlines, e.g. UNION/*55_bytes*/SELECT)
 			end := -1
-			limit := i + 50
+			limit := i + 1026
 			if limit > n {
 				limit = n
 			}
@@ -407,9 +413,18 @@ func canonicalizeSegment(src []byte, cv *canonicalView) {
 	tryDecodeBase64Peek(src, cv)
 }
 
+func isASCIIAlphaByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 func isB64Char(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
 		(b >= '0' && b <= '9') || b == '+' || b == '/' || b == '-' || b == '_' || b == '='
+}
+
+func isB64BodyChar(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') || b == '+' || b == '/' || b == '-' || b == '_'
 }
 
 func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
@@ -417,21 +432,34 @@ func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
 	// 1. If a JWT header token ("eyJ...") is present, always decode its header first (even if payload/sig is longer!)
 	if jwtIdx := bytes.Index(src, []byte("eyJ")); jwtIdx >= 0 {
 		end := jwtIdx + 3
-		for end < len(src) && isB64Char(src[end]) && src[end] != '=' {
+		for end < len(src) && isB64BodyChar(src[end]) {
 			end++
 		}
 		if end-jwtIdx >= 12 && end-jwtIdx <= 320 {
-			writePos = appendDecodedB64Token(src[jwtIdx:end], cv, writePos)
+			writePos = appendDecodedB64Token(src[jwtIdx:end], cv, writePos, false)
 		}
 	}
 
-	// 2. Also decode the longest Base64 token in the segment
+	// 2. Also decode the longest Base64 token in the segment (treating '=' only as trailing padding, never mid-token!)
 	bestStart, bestLen := 0, 0
 	curStart := -1
 	for i := 0; i < len(src); i++ {
-		if isB64Char(src[i]) {
+		c := src[i]
+		if isB64BodyChar(c) {
 			if curStart < 0 {
 				curStart = i
+			}
+		} else if c == '=' {
+			if curStart >= 0 {
+				end := i + 1
+				if end < len(src) && src[end] == '=' {
+					end++
+					i++
+				}
+				if end-curStart >= 12 && end-curStart > bestLen {
+					bestStart, bestLen = curStart, end-curStart
+				}
+				curStart = -1
 			}
 		} else if curStart >= 0 {
 			if i-curStart > bestLen {
@@ -450,23 +478,32 @@ func tryDecodeBase64Peek(src []byte, cv *canonicalView) {
 		bestLen = 680
 	}
 	seg := src[bestStart : bestStart+bestLen]
-	hasUpper, hasLower, hasDigitOrPad := false, false, false
+	hasUpper, hasLower, hasDigitOrPad, hasB64Punct := false, false, false, false
 	for _, b := range seg {
 		if b >= 'A' && b <= 'Z' {
 			hasUpper = true
 		} else if b >= 'a' && b <= 'z' {
 			hasLower = true
-		} else if (b >= '0' && b <= '9') || b == '=' || b == '+' || b == '/' {
+		} else if b >= '0' && b <= '9' {
 			hasDigitOrPad = true
+		} else if b == '=' || b == '+' || b == '/' || b == '-' || b == '_' {
+			hasDigitOrPad = true
+			hasB64Punct = true
 		}
+	}
+	if !hasB64Punct && len(seg) < 24 {
+		return
+	}
+	if bestLen < 20 && !hasB64Punct {
+		return
 	}
 	if !(hasUpper && (hasLower || hasDigitOrPad)) {
 		return
 	}
-	_ = appendDecodedB64Token(seg, cv, writePos)
+	_ = appendDecodedB64Token(seg, cv, writePos, !hasB64Punct)
 }
 
-func appendDecodedB64Token(seg []byte, cv *canonicalView, writePos int) int {
+func appendDecodedB64Token(seg []byte, cv *canonicalView, writePos int, requireSpaceOrOp bool) int {
 	if writePos+8 >= len(cv.b64Buf) {
 		return writePos
 	}
@@ -479,32 +516,43 @@ func appendDecodedB64Token(seg []byte, cv *canonicalView, writePos int) int {
 		}
 	}
 	trimmed := seg
+	if len(trimmed) > 680 {
+		trimmed = trimmed[:680]
+	}
 	if len(trimmed)%4 != 0 {
+		trimmed = bytes.TrimRight(trimmed, "=")
 		enc = base64.RawURLEncoding
-		for _, b := range seg {
+		for _, b := range trimmed {
 			if b == '+' || b == '/' {
 				enc = base64.RawStdEncoding
 				break
 			}
 		}
 	}
-	if len(trimmed) > 680 {
-		trimmed = trimmed[:680]
-	}
 	n, err := enc.Decode(decBuf[:], trimmed)
 	if err != nil || n < 4 {
 		return writePos
 	}
 	printable := 0
+	hasSpaceOrOp := false
 	for i := 0; i < n; i++ {
 		c := decBuf[i]
 		if (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\r' || c == '\t' {
 			printable++
 		}
+		switch c {
+		case ' ', '\'', '"', '<', '>', '(', ')', '=', ';', '/', ':', '$':
+			hasSpaceOrOp = true
+		}
 		decBuf[i] = toLowerASCII(c)
 	}
 	isJavaMagic := n >= 4 && decBuf[0] == 0xac && decBuf[1] == 0xed
-	if isJavaMagic || float64(printable)/float64(n) >= 0.72 {
+	minPrintable := 0.72
+	if requireSpaceOrOp {
+		minPrintable = 0.88
+	}
+	ok := isJavaMagic || (float64(printable)/float64(n) >= minPrintable && (!requireSpaceOrOp || hasSpaceOrOp))
+	if ok {
 		if writePos > 0 && writePos < len(cv.b64Buf) {
 			cv.b64Buf[writePos] = ' '
 			writePos++

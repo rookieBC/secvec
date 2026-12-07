@@ -327,6 +327,225 @@ func detectBareOpenRedirect(lowView []byte) float32 {
 	return 0
 }
 
+func detectObfuscatedURLHostSSRF(lowView []byte) float32 {
+	n := len(lowView)
+	if n < 7 {
+		return 0
+	}
+	var best float32
+	for i := 0; i < n; i++ {
+		authStart := -1
+		isHTTP := false
+		if i+2 < n && lowView[i] == ':' && lowView[i+1] == '/' && lowView[i+2] == '/' {
+			if i == 0 || !isWordByte(lowView[i-1]) {
+				continue
+			}
+			if i >= 4 && hasPrefixFold(lowView[i-4:], "http://") {
+				isHTTP = true
+			} else if i >= 5 && hasPrefixFold(lowView[i-5:], "https://") {
+				isHTTP = true
+			}
+			authStart = i + 3
+		} else if i+1 < n && (lowView[i] == 'h' || lowView[i] == 'H') {
+			if (i+5 < n && hasPrefixFold(lowView[i:], "http:") && (lowView[i+5] == '\\' || (i+6 < n && lowView[i+5] == '/' && lowView[i+6] == '\\'))) ||
+				(i+6 < n && hasPrefixFold(lowView[i:], "https:") && (lowView[i+6] == '\\' || (i+7 < n && lowView[i+6] == '/' && lowView[i+7] == '\\'))) {
+				if 0.90 > best {
+					best = 0.90
+				}
+			}
+		} else if i+2 < n && lowView[i] == '/' && lowView[i+1] == '/' {
+			if i == 0 || lowView[i-1] == '=' || lowView[i-1] == '"' || lowView[i-1] == '\'' ||
+				lowView[i-1] == ' ' || lowView[i-1] == '\t' || lowView[i-1] == '<' || lowView[i-1] == '(' {
+				authStart = i + 2
+				isHTTP = true
+			}
+		}
+		if authStart < 0 || authStart >= n {
+			continue
+		}
+		for authStart < n && lowView[authStart] == '/' {
+			authStart++
+		}
+		if authStart >= n {
+			continue
+		}
+		j := authStart
+		inBr := lowView[authStart] == '['
+		for j < n {
+			c := lowView[j]
+			if inBr {
+				if c == ']' {
+					inBr = false
+					j++
+					continue
+				}
+				if c <= ' ' || c == '"' || c == '\'' || c == '<' || c == '>' {
+					break
+				}
+				j++
+				continue
+			}
+			if c == '/' || c == '?' || c == '#' || c <= ' ' || c == '"' || c == '\'' ||
+				c == '<' || c == '>' || c == ')' || c == '}' || c == ',' || c == ';' {
+				break
+			}
+			j++
+		}
+		auth := lowView[authStart:j]
+		if len(auth) == 0 {
+			continue
+		}
+		if bytes.IndexByte(auth, '\\') >= 0 && 0.92 > best {
+			best = 0.92
+		}
+		if at := bytes.LastIndexByte(auth, '@'); at >= 0 {
+			if isHTTP && at > 0 && at+1 < len(auth) && 0.88 > best {
+				best = 0.88
+			}
+			auth = auth[at+1:]
+			if len(auth) == 0 {
+				continue
+			}
+		}
+		if auth[0] == '[' {
+			if endBr := bytes.IndexByte(auth, ']'); endBr > 1 {
+				v6 := auth[1:endBr]
+				if bytes.Equal(v6, []byte("::1")) || bytes.Equal(v6, []byte("::")) ||
+					containsASCIICase(v6, "::ffff:") || containsASCIICase(v6, "0:0:0:0:0:ffff") ||
+					containsASCIICase(v6, "7f00:") || containsASCIICase(v6, "a9fe:") ||
+					containsASCIICase(v6, "fe80:") || hasPrefixFold(v6, "fc") || hasPrefixFold(v6, "fd") ||
+					bytes.Contains(v6, []byte("127.")) || bytes.Contains(v6, []byte("169.254.")) ||
+					bytes.Contains(v6, []byte("0:0:0:0:0:0:0:1")) {
+					return 0.96
+				}
+			}
+			continue
+		}
+		host := auth
+		if colon := bytes.LastIndexByte(host, ':'); colon >= 0 {
+			port := host[colon+1:]
+			allDig := len(port) > 0
+			for _, pb := range port {
+				if pb < '0' || pb > '9' {
+					allDig = false
+					break
+				}
+			}
+			if allDig {
+				host = host[:colon]
+			}
+		}
+		host = bytes.TrimSuffix(host, []byte("."))
+		if len(host) == 0 {
+			continue
+		}
+		if hasSuffixFold(host, ".nip.io") || hasSuffixFold(host, ".sslip.io") ||
+			hasSuffixFold(host, ".xip.io") || hasSuffixFold(host, ".localtest.me") ||
+			hasSuffixFold(host, ".lvh.me") || hasSuffixFold(host, ".vcap.me") ||
+			hasSuffixFold(host, ".localhost") ||
+			containsASCIICase(host, "metadata.google.internal") || bytes.Equal(host, []byte("100.100.100.200")) {
+			return 0.95
+		}
+		if s := scoreObfuscatedNumericHost(host); s > best {
+			best = s
+		}
+		if j > i+1 {
+			i = j - 1
+		}
+	}
+	return best
+}
+
+func containsASCIICase(b []byte, sub string) bool {
+	if len(sub) == 0 || len(b) < len(sub) {
+		return false
+	}
+	for i := 0; i <= len(b)-len(sub); i++ {
+		if hasPrefixFold(b[i:], sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSuffixFold(b []byte, suffix string) bool {
+	if len(b) < len(suffix) {
+		return false
+	}
+	return hasPrefixFold(b[len(b)-len(suffix):], suffix)
+}
+
+func scoreObfuscatedNumericHost(host []byte) float32 {
+	if len(host) == 0 || len(host) > 64 {
+		return 0
+	}
+	var vals [4]uint64
+	numLabels := 0
+	hasHex := false
+	hasOct := false
+	start := 0
+	for p := 0; p <= len(host); p++ {
+		if p < len(host) && host[p] != '.' {
+			continue
+		}
+		lbl := host[start:p]
+		start = p + 1
+		if len(lbl) == 0 || numLabels >= 4 {
+			return 0
+		}
+		var v uint64
+		if len(lbl) >= 3 && lbl[0] == '0' && (lbl[1] == 'x' || lbl[1] == 'X') {
+			hasHex = true
+			for _, c := range lbl[2:] {
+				var d uint64
+				switch {
+				case c >= '0' && c <= '9':
+					d = uint64(c - '0')
+				case c >= 'a' && c <= 'f':
+					d = uint64(c-'a') + 10
+				case c >= 'A' && c <= 'F':
+					d = uint64(c-'A') + 10
+				default:
+					return 0
+				}
+				v = (v << 4) | d
+				if v > 0xffffffff {
+					v = 0xffffffff
+				}
+			}
+		} else {
+			if len(lbl) >= 2 && lbl[0] == '0' {
+				hasOct = true
+			}
+			for _, c := range lbl {
+				if c < '0' || c > '9' {
+					return 0
+				}
+				v = v*10 + uint64(c-'0')
+				if v > 0xffffffff {
+					v = 0xffffffff
+				}
+			}
+		}
+		vals[numLabels] = v
+		numLabels++
+	}
+	if hasHex || hasOct {
+		return 0.96
+	}
+	if numLabels == 1 || numLabels == 2 || numLabels == 3 {
+		return 0.95
+	}
+	if numLabels == 4 {
+		a, b, c, d := vals[0], vals[1], vals[2], vals[3]
+		if a == 0 || (a == 169 && b == 254) ||
+			(a == 100 && b == 100 && c == 100 && d == 200) {
+			return 0.95
+		}
+	}
+	return 0
+}
+
 // isRelativeModuleImportOnly checks whether all "../" occurrences inside a JS/TS source module
 // belong to ES/CommonJS relative module imports (from "../...", require("../..."), define(["../..."])).
 func isRelativeModuleImportOnly(lowView []byte) bool {
@@ -414,6 +633,20 @@ func hasURLSchemePrefix(lowView []byte) bool {
 		bytes.HasPrefix(s, []byte("gopher://")) || bytes.HasPrefix(s, []byte("dict://")) ||
 		bytes.HasPrefix(s, []byte("file://")) || bytes.HasPrefix(s, []byte("tftp://")) ||
 		bytes.HasPrefix(s, []byte("jar:")) || bytes.HasPrefix(s, []byte("phar://"))
+}
+
+func hasNonFileSSRFDangerScheme(lowView []byte) bool {
+	return bytes.Contains(lowView, []byte("gopher://")) ||
+		bytes.Contains(lowView, []byte("dict://")) ||
+		bytes.Contains(lowView, []byte("file://localhost")) ||
+		bytes.Contains(lowView, []byte("phar://")) ||
+		bytes.Contains(lowView, []byte("expect://")) ||
+		bytes.Contains(lowView, []byte("tftp://")) ||
+		bytes.Contains(lowView, []byte("jar:http")) ||
+		bytes.Contains(lowView, []byte("jar:file")) ||
+		bytes.Contains(lowView, []byte("netdoc://")) ||
+		bytes.Contains(lowView, []byte("ldap://127.")) ||
+		bytes.Contains(lowView, []byte("rmi://127."))
 }
 
 // isStrictCleanNumericScalar identifies pure decimal integers so fast-path scalars bypass CGO completely.
@@ -535,14 +768,15 @@ func evaluateSegmentVector(
 
 	// Determine whether fenced examples inside this segment are suppressed by authentic article prose
 	lexClean := !docUnclosedQuote && docBracketImb <= 2
-	authenticFencedDoc := outSum.fencedAtkScore > 0 && outSum.unfencedAtkScore == 0 &&
-		(outSum.unfencedProseByte >= 48 || profile == SensitivityCodeAndDocSafe) && profile != SensitivityStrict
+	authenticFencedDoc := outSum.fencedAtkScore > 0 && outSum.unfencedAtkScore == 0 && !outSum.hardExploit &&
+		((outSum.unfencedProseByte >= 450 && outSum.docArticleSignal >= 0.45) || (profile == SensitivityCodeAndDocSafe && outSum.unfencedProseByte >= 64)) &&
+		profile != SensitivityStrict
 
 	outerJSON := isCleanOuterJSON(fullDoc)
 	codeBalanceOK := lexClean || len(seg) >= 384 || (len(seg) >= 160 && docBracketImb <= 6)
-	isCleanMinJS := !outerJSON && codeBalanceOK && outSum.packerSignal < 0.45 && outSum.webshellInSignal < 0.55 &&
+	isCleanMinJS := !outerJSON && codeBalanceOK && !outSum.hardExploit && outSum.packerSignal < 0.45 && outSum.webshellInSignal < 0.55 &&
 		outSum.minJSSignal >= 0.48 && len(seg) >= 70 && !startsWithMarkupEscape(seg)
-	isCleanSrcCode := !outerJSON && codeBalanceOK && outSum.packerSignal < 0.45 && outSum.webshellInSignal < 0.55 &&
+	isCleanSrcCode := !outerJSON && codeBalanceOK && !outSum.hardExploit && outSum.packerSignal < 0.45 && outSum.webshellInSignal < 0.55 &&
 		outSum.sourceCodeSignal >= 0.48 && len(seg) >= 48 && !startsWithMarkupEscape(seg)
 
 	// If a >360B single-segment prose/JSON carries a localized unfenced exploit needle, focus morphology on the needle!
@@ -999,7 +1233,19 @@ func evaluateSegmentVector(
 	}
 
 	// 33: prim_ssrf_net_scheme
-	v2[DimPrimSSRFNetScheme] = maxF32(getChain(ids.ssrfInternal), getChain(ids.ssrfDangerScheme))
+	dangerSSRF := getChain(ids.ssrfDangerScheme)
+	if dangerSSRF > 0 && profile != SensitivityStrict &&
+		bytes.Contains(normView, []byte("](file:///")) &&
+		(outSum.docArticleSignal >= 0.20 || outSum.proseSignal >= 0.25) &&
+		v2[DimPrimSensitivePath] == 0 && v2[DimPrimPathTraversal] == 0 &&
+		!bytes.Contains(normView, []byte("<!entity")) && !bytes.Contains(normView, []byte("<!doctype")) &&
+		!hasNonFileSSRFDangerScheme(normView) {
+		dangerSSRF = 0
+	}
+	v2[DimPrimSSRFNetScheme] = maxF32(getChain(ids.ssrfInternal), dangerSSRF)
+	if obfSSRF := detectObfuscatedURLHostSSRF(normView); obfSSRF > v2[DimPrimSSRFNetScheme] {
+		v2[DimPrimSSRFNetScheme] = obfSSRF
+	}
 	if redirScore >= 0.75 && v2[DimPrimSSRFNetScheme] < 0.56 {
 		v2[DimPrimSSRFNetScheme] = 0.56
 	}
@@ -1129,6 +1375,11 @@ func evaluateSegmentVector(
 			maxCorePrim = v2[d]
 		}
 	}
+	for d := 64; d <= 75; d++ {
+		if v2[d] > maxCorePrim {
+			maxCorePrim = v2[d]
+		}
+	}
 
 	// 77: suppress_minified_js
 	if isCleanMinJS && v2[DimPrimPathTraversal] == 0 && v2[DimPrimSSRFNetScheme] < 0.5 && jndiScore == 0 {
@@ -1163,7 +1414,8 @@ func evaluateSegmentVector(
 	}
 	// 80: suppress_safe_uri
 	if v2[DimPrimSSRFNetScheme] == 0 && v2[DimPrimPathTraversal] == 0 && v2[DimPrimXSSEventProto] == 0 &&
-		v2[DimPrimXSSTagDOM] == 0 && v2[DimQuoteImbalance] < 0.45 && redirScore == 0 && !bytes.ContainsAny(normView, "<>'\"`;|${}") {
+		v2[DimPrimXSSTagDOM] == 0 && v2[DimQuoteImbalance] < 0.45 && redirScore == 0 &&
+		detectObfuscatedURLHostSSRF(normView) == 0 && !bytes.ContainsAny(normView, "<>'\"`;|${}") {
 		normTrim := bytes.TrimSpace(normView)
 		normIsHTTP := (hasPrefixFold(normTrim, "https://") || hasPrefixFold(normTrim, "http://")) && bytes.IndexByte(normTrim, ' ') < 0
 		normIsCleanPath := len(normTrim) >= 4 && normTrim[0] == '/' && normTrim[1] != '/' && normTrim[1] != '\\' &&
@@ -1257,6 +1509,12 @@ func evaluateSegmentVector(
 
 // projectSyntaxSpectrum projects the 6x6 byte-role Markov transitions together with the
 // 12x12 minirehs/ragel operator Bigram transition matrix into the 8 grey-box dimensions [40..47].
+// Uses exact zero-sum, pairwise-orthogonal rows from a 36x36 Paley Hadamard matrix and H16 rows.
+var hadamard36Masks = [TransitionDimCount]uint64{
+	0xd18b3462f, 0xa316a8c5f, 0x462d918bf, 0x8c5b2317d,
+	0x2e747462d, 0x5ce868c5b, 0xb9d0518b7, 0x73a0e316d,
+}
+
 func projectSyntaxSpectrum(trans *[36]int, totalByteTrans int, opBigram *[ragel.MaxCategories][ragel.MaxCategories]uint16, dst []float32) {
 	invT := 1.0 / float64(maxInt(totalByteTrans, 1))
 	var opTotal int
@@ -1272,19 +1530,21 @@ func projectSyntaxSpectrum(trans *[36]int, totalByteTrans int, opBigram *[ragel.
 		invOp = 1.0 / float64(opTotal)
 	}
 
+	const meanUniform = 1.0 / 36.0
 	for k := 0; k < TransitionDimCount; k++ {
+		mask := hadamard36Masks[k]
 		var acc float64
 		for t := 0; t < 36; t++ {
-			h := uint64(k*41 + t*131 + 17)
-			h = (h ^ (h >> 16)) * 0x45d9f3b
-			sign := 1.0
-			if (h>>uint(k%8))&1 == 1 {
-				sign = -1.0
+			sign := -1.0
+			if (mask>>uint(t))&1 != 0 {
+				sign = 1.0
 			}
-			acc += sign * float64(trans[t]) * invT
+			centered := float64(trans[t])*invT - meanUniform
+			acc += sign * centered
 		}
 		val := acc * 1.5
 		if opTotal > 0 {
+			row := uint(k + 1)
 			var opAcc float64
 			for r := 0; r < NumOperatorCats; r++ {
 				for c := 0; c < NumOperatorCats; c++ {
@@ -1292,9 +1552,13 @@ func projectSyntaxSpectrum(trans *[36]int, totalByteTrans int, opBigram *[ragel.
 					if cnt == 0 {
 						continue
 					}
-					idx := r*NumOperatorCats + c
+					idx := uint(r*NumOperatorCats + c)
+					// Balanced H16 rows 1..8 (exact zero-sum over 144 = 9*16 entries).
+					v := row & (idx & 15)
+					v ^= v >> 2
+					v ^= v >> 1
 					sign := 1.0
-					if ((k*37 + idx*73 + 11) & 2) != 0 {
+					if (v & 1) != 0 {
 						sign = -1.0
 					}
 					opAcc += sign * float64(cnt) * invOp

@@ -144,6 +144,115 @@ func loadWildTrainSamples() ([]secvec.Sample, int) {
 	return out, totalWildRecords
 }
 
+type externalOODTrainEntry struct {
+	ID             string `json:"id"`
+	Source         string `json:"source"`
+	Label          string `json:"label"`
+	IsHardNegative bool   `json:"is_hard_negative"`
+	Payload        string `json:"payload"`
+}
+
+// loadExternalOODTrainSamples loads strictly deduplicated external OOD training samples from
+// examples/datasets/external_ood_train.jsonl, applying the same hygiene filtering as wild_train
+// and deterministic stride-capping at 160 samples per class.
+func loadExternalOODTrainSamples() ([]secvec.Sample, int) {
+	p := filepath.Join("examples", "datasets", "external_ood_train.jsonl")
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, 0
+	}
+	defer f.Close()
+
+	byClass := make(map[string][]secvec.Sample)
+	totalOODRecords := 0
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var rec externalOODTrainEntry
+		if err := json.Unmarshal(line, &rec); err != nil {
+			continue
+		}
+		totalOODRecords++
+		meta := secvec.LookupClassMeta(rec.Label)
+		if meta.Name != rec.Label {
+			continue
+		}
+		raw := strings.TrimSpace(rec.Payload)
+		p4 := secvec.EmbedPayload4xString(rec.Payload)
+		if meta.IsAttack {
+			if len(raw) < 6 || p4[secvec.DimAlphaIdentPurity] >= 0.75 || p4[secvec.DimNumericPurity] >= 0.75 || p4[secvec.DimHashLike] >= 0.80 {
+				continue
+			}
+			if rec.Label == secvec.ClassSSRF && (p4[secvec.Dim2xSubXSSBreakout] >= 0.45 || strings.Contains(raw, "@") || strings.Contains(strings.ToLower(raw), "redirect=")) {
+				continue
+			}
+			if p4[secvec.Dim2xSuppressSafeURI] > 0.4 || p4[secvec.Dim2xSuppressCleanStruct] > 0.4 {
+				continue
+			}
+			hasTextCodeSupp := p4[secvec.Dim2xSuppressProse] > 0.4 ||
+				p4[secvec.Dim2xSuppressMinifiedJS] > 0.4 ||
+				p4[secvec.Dim2xSuppressSourceCode] > 0.4 ||
+				p4[secvec.Dim2xSuppressArticleHTML] > 0.4
+			if hasTextCodeSupp && p4[secvec.DimPrimPromptInj] < 0.4 {
+				continue
+			}
+			if !matchesClassDominantFeature(rec.Label, &p4) {
+				continue
+			}
+		} else {
+			if p4[secvec.Dim2xMultiPrimConfirm] > 0.40 || p4[secvec.DimPrimPromptInj] > 0 {
+				continue
+			}
+			switch rec.Label {
+			case secvec.ClassBenignURIPath:
+				if !(p4[secvec.DimURIPathLike] >= 0.45 || p4[secvec.Dim2xSuppressSafeURI] >= 0.35) ||
+					p4[secvec.DimNumericPurity] >= 0.45 || p4[secvec.DimAlphaIdentPurity] >= 0.55 || p4[secvec.DimHashLike] >= 0.60 {
+					continue
+				}
+			case secvec.ClassBenignNaturalText:
+				if len(raw) < 16 || !strings.Contains(raw, " ") ||
+					p4[secvec.DimNumericPurity] >= 0.45 || p4[secvec.DimAlphaIdentPurity] >= 0.55 || p4[secvec.DimURIPathLike] >= 0.45 {
+					continue
+				}
+			case secvec.ClassBenignCodeJS:
+				if p4[secvec.Dim2xSuppressMinifiedJS] < 0.25 && p4[secvec.Dim2xSuppressSourceCode] < 0.25 {
+					continue
+				}
+			case secvec.ClassBenignMarkupDoc:
+				if p4[secvec.Dim2xSuppressArticleHTML] < 0.20 && p4[secvec.Dim2xSuppressProse] < 0.30 &&
+					!strings.Contains(raw, "<") && !strings.Contains(raw, "#") {
+					continue
+				}
+			}
+		}
+		byClass[rec.Label] = append(byClass[rec.Label], secvec.NewSampleSlice(rec.Label, p4[:], rec.IsHardNegative))
+	}
+
+	const maxOODPerClass = 90
+	keys := make([]string, 0, len(byClass))
+	for k := range byClass {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out []secvec.Sample
+	for _, cls := range keys {
+		cands := byClass[cls]
+		if len(cands) <= maxOODPerClass {
+			out = append(out, cands...)
+			continue
+		}
+		for k := 0; k < maxOODPerClass; k++ {
+			idx := (k * len(cands)) / maxOODPerClass
+			out = append(out, cands[idx])
+		}
+	}
+	return out, totalOODRecords
+}
+
 func main() {
 	if err := os.MkdirAll("assets", 0755); err != nil {
 		panic(err)
@@ -156,6 +265,12 @@ func main() {
 		fmt.Printf("Augmented Payload Training Set with %d class-balanced wild GitHub/CRS/CVE samples (from %d wild benchmark records; wild_holdout strictly excluded)\n",
 			len(wildTrain), totalWildSuite)
 		pTrain = append(pTrain, wildTrain...)
+	}
+	oodTrain, totalOODSuite := loadExternalOODTrainSamples()
+	if len(oodTrain) > 0 {
+		fmt.Printf("Augmented Payload Training Set with %d class-balanced external OOD train samples (from %d zero-overlap records)\n",
+			len(oodTrain), totalOODSuite)
+		pTrain = append(pTrain, oodTrain...)
 	}
 	reqTrain, reqHold, respTrain, respHold, tfcTrain, tfcHold := secvec.BuildFlowBenchmarkDataset()
 	wTrain, wHold := secvec.BuildWireBenchmarkDataset()
