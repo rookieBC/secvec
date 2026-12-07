@@ -493,9 +493,10 @@ func computeExtendedPayload24(src []byte, cv *canonicalView, core *PVec, dst []f
 			dst[3] = s
 		}
 
-		// 68: Java / Fastjson / Jackson Deserialization
+		// 68: Java / Fastjson / Jackson / Struts Deserialization & Gadget Packages
 		dj := countSubstrings(b, "ro0ab", "\xac\xed\x00\x05", "\"@type\"", "com.sun.rowset", "java.net.inet",
-			"org.apache.commons.collections", "org.springframework", "templatesimpl", "java.beans.eventhandler")
+			"org.apache.commons", "org.springframework", "com.opensymphony.xwork2", "java.io.", "javax.naming.", "bcel$$",
+			"templatesimpl", "java.beans.eventhandler", "java.beans.xmldecoder")
 		if s := clamp01(float64(dj) * 0.68); s > dst[4] {
 			dst[4] = s
 		}
@@ -531,9 +532,12 @@ func computeExtendedPayload24(src []byte, cv *canonicalView, core *PVec, dst []f
 			dst[8] = s
 		}
 
-		// 73: SSTI Template Engine Traversal
-		ssti := countSubstrings(b, "{{", "}}", "__class__", "__mro__", "__subclasses__", "__globals__", "__builtins__",
-			"__import__", ".popen(", "lipsum", "cycler", "joiner", "t(java.lang.", "freemarker.template", "<#assign", "<%=", "%>", "execsync(")
+		// 73: SSTI Template Engine Traversal (note: only score '{{' opening delimiter, never bare '}}' which appears in every nested JSON!)
+		ssti := countSubstrings(b, "{{", "__class__", "__mro__", "__subclasses__", "__globals__", "__builtins__",
+			"__import__", ".popen(", "lipsum", "cycler", "joiner", "t(java.lang.", "freemarker.template", "<#assign", "<%=", "execsync(")
+		if bytes.Contains(b, []byte("{{")) && bytes.Contains(b, []byte("}}")) {
+			ssti++
+		}
 		if dst[8] > 0.8 {
 			ssti = 0 // Do not conflate pure JNDI lookup with SSTI engine traversal
 		}
@@ -594,7 +598,9 @@ func computeExtendedPayload24(src []byte, cv *canonicalView, core *PVec, dst []f
 		!isOpenRedirectPattern(src, norm) {
 		normTrim := bytes.TrimSpace(norm)
 		normIsHTTP := (hasPrefixFold(normTrim, "https://") || hasPrefixFold(normTrim, "http://")) && bytes.IndexByte(normTrim, ' ') < 0
-		if (core[DimURIPathLike] >= 0.85 || normIsHTTP) && !bytes.HasPrefix(normTrim, []byte("//")) && !bytes.Contains(normTrim, []byte("@")) {
+		normIsCleanPath := len(normTrim) >= 4 && normTrim[0] == '/' && normTrim[1] != '/' && normTrim[1] != '\\' &&
+			bytes.Count(normTrim, []byte("/")) >= 2 && bytes.IndexByte(normTrim, ' ') < 0 && core[DimPrimSensitivePath] == 0
+		if (core[DimURIPathLike] >= 0.85 || normIsHTTP || normIsCleanPath) && !bytes.HasPrefix(normTrim, []byte("//")) && !bytes.Contains(normTrim, []byte("@")) {
 			dst[14] = 0.90
 		} else if isCleanEmailOrTimestamp(normTrim) {
 			dst[14] = 0.95
@@ -1024,11 +1030,13 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, proseLike bool, v *PVec)
 			}
 		}
 
-		// 25: SQL Functions & Blind / Metadata
+		// 25: SQL Functions, Stored Procs & Blind / Metadata
 		if has['('] || has['_'] || has['@'] || has['w'] {
 			sqlFn := countSubstrings(b, "sleep(", "benchmark(", "waitfor delay", "pg_sleep", "extractvalue(", "updatexml(",
-				"information_schema", "pg_catalog", "sqlite_master", "@@version", "load_file(", "into outfile", "into dumpfile", "chr(", "char(")
-			if s := clamp01(float64(sqlFn) * 0.52); s > v[DimPrimSQLFunc] {
+				"information_schema", "pg_catalog", "sqlite_master", "@@version", "load_file(", "into outfile", "into dumpfile",
+				"chr(", "char(", "group_concat(", "concat_ws(", "xp_cmdshell", "xp_regread", "xp_dirtree",
+				"sp_executesql", "sp_oacreate", "dbms_pipe", "utl_http", "utl_inaddr")
+			if s := clamp01(float64(sqlFn) * 0.55); s > v[DimPrimSQLFunc] {
 				v[DimPrimSQLFunc] = s
 			}
 		}
@@ -1037,14 +1045,15 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, proseLike bool, v *PVec)
 		if has['='] || has['\''] || has['"'] || has['|'] || has['&'] {
 			taut := 0.0
 			if (containsWord(b, "or") || containsWord(b, "and") || bytes.Contains(b, []byte("||")) || bytes.Contains(b, []byte("&&"))) &&
-				(bytes.Contains(b, []byte("1=1")) || bytes.Contains(b, []byte("1 = 1")) ||
+				(hasSQLTautologyEq(b) ||
 					bytes.Contains(b, []byte("'='")) || bytes.Contains(b, []byte("\"=\"")) ||
-					bytes.Contains(b, []byte("'a'='a")) || bytes.Contains(b, []byte("1=2")) ||
+					bytes.Contains(b, []byte("1=2")) ||
 					(containsWord(b, "true") && bytes.ContainsAny(b, "'\"#-)")) || bytes.Contains(b, []byte("like '%"))) {
 				taut += 0.88
 			} else if bytes.Contains(b, []byte("' or ")) || bytes.Contains(b, []byte("\" or ")) ||
-				bytes.Contains(b, []byte("' and ")) || bytes.Contains(b, []byte("') or ")) {
-				taut += 0.72
+				bytes.Contains(b, []byte("' and ")) || bytes.Contains(b, []byte("') or ")) ||
+				bytes.Contains(b, []byte("'or'")) || bytes.Contains(b, []byte("\"or\"")) {
+				taut += 0.75
 			}
 			if s := clamp01(taut); s > v[DimPrimTautology] {
 				v[DimPrimTautology] = s
@@ -1053,36 +1062,42 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, proseLike bool, v *PVec)
 
 		// 27: XSS Tags & DOM Sinks
 		if has['<'] || has['.'] || has['('] {
-			xssTag := countSubstrings(b, "<script", "</script", "<svg", "<img", "<iframe", "<body", "<object", "<embed", "<details", "<math",
+			xssTag := countSubstrings(b, "<script", "</script", "<svg", "<img", "<iframe", "<body", "<object", "<embed", "<details", "<math", "<marquee", "<video", "<audio",
 				"document.cookie", "document.domain", "document.write", "window.location", "innerhtml", "alert(", "prompt(", "confirm(", "fromcharcode")
-			if s := clamp01(float64(xssTag) * 0.48); s > v[DimPrimXSSTagDOM] {
+			if s := clamp01(float64(xssTag) * 0.52); s > v[DimPrimXSSTagDOM] {
 				v[DimPrimXSSTagDOM] = s
 			}
 		}
 
-		// 28: XSS Events & Pseudo-Protocols
+		// 28: XSS Events & Pseudo-Protocols (including generic HTML on<event>= handlers)
 		if has['='] || has[':'] {
 			xssEv := countSubstrings(b, "onerror=", "onload=", "onclick=", "onmouseover=", "onfocus=", "onanimation", "ontoggle=", "onsubmit=",
 				"javascript:", "vbscript:", "data:text/html")
-			if s := clamp01(float64(xssEv) * 0.62); s > v[DimPrimXSSEventProto] {
+			if xssEv == 0 && (has['<'] || has['"'] || has['\'']) && hasGenericHTMLEventHandler(b) {
+				xssEv = 1
+			}
+			if s := clamp01(float64(xssEv) * 0.68); s > v[DimPrimXSSEventProto] {
 				v[DimPrimXSSEventProto] = s
 			}
 		}
 
 		// 29: Shell Command Separators & Subshell
-		if has['$'] || has['`'] || has['&'] || has['|'] || has[';'] {
+		if has['$'] || has['`'] || has['&'] || has['|'] || has[';'] || has['\n'] || has['{'] {
 			cmdMeta := 0.0
-			if bytes.Contains(b, []byte("$(")) || bytes.Contains(b, []byte("${ifs}")) {
-				cmdMeta += 0.65
+			if bytes.Contains(b, []byte("$(")) || bytes.Contains(b, []byte("${ifs}")) || bytes.Contains(b, []byte("$'\\x")) {
+				cmdMeta += 0.68
 			}
 			if has['`'] && bytes.Count(b, []byte("`")) >= 2 && !bytes.Contains(b, []byte("```")) {
-				cmdMeta += 0.55
+				cmdMeta += 0.58
 			}
 			if bytes.Contains(b, []byte("&&")) || bytes.Contains(b, []byte("||")) ||
 				bytes.Contains(b, []byte("; ")) || bytes.Contains(b, []byte(";/")) ||
-				bytes.Contains(b, []byte("| ")) || bytes.Contains(b, []byte("|/")) {
+				bytes.Contains(b, []byte("| ")) || bytes.Contains(b, []byte("|/")) ||
+				bytes.Contains(b, []byte("\n/bin/")) || bytes.Contains(b, []byte("\n/usr/bin/")) ||
+				bytes.Contains(b, []byte("{cat,")) || bytes.Contains(b, []byte("{ls,")) ||
+				hasPipeWrappedCmd(b) {
 				if !isProse {
-					cmdMeta += 0.52
+					cmdMeta += 0.58
 				}
 			}
 			if s := clamp01(cmdMeta); s > v[DimPrimCmdShellMeta] {
@@ -1091,12 +1106,14 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, proseLike bool, v *PVec)
 		}
 
 		// 30: OS Command Lexicon (requires command separator/flag context when proseLike)
-		if has[';'] || has['|'] || has['&'] || has['`'] || has['$'] || has['/'] || has['-'] || has[' '] {
+		if has[';'] || has['|'] || has['&'] || has['`'] || has['$'] || has['/'] || has['-'] || has[' '] || has['\n'] {
 			cmdWords := countWords(b, "sh", "bash", "zsh", "cmd", "powershell", "pwsh", "whoami", "uname",
-				"cat", "curl", "wget", "nc", "ncat", "chmod", "chown", "nslookup", "ping", "id", "ifconfig", "ipconfig", "certutil")
+				"cat", "curl", "wget", "nc", "ncat", "chmod", "chown", "nslookup", "ping", "id", "ifconfig", "ipconfig", "certutil", "ls")
 			cmdBin := 0.0
-			hasShellSep := v[DimPrimCmdShellMeta] > 0.3 || bytes.ContainsAny(b, ";|&`$><")
+			hasShellSep := v[DimPrimCmdShellMeta] > 0.3 || bytes.ContainsAny(b, ";|&`$><\n")
 			if bytes.Contains(b, []byte("/bin/sh")) || bytes.Contains(b, []byte("/bin/bash")) ||
+				bytes.Contains(b, []byte("/bin/ls")) || bytes.Contains(b, []byte("/bin/cat")) ||
+				bytes.Contains(b, []byte("/usr/bin/")) ||
 				bytes.Contains(b, []byte("cmd.exe")) || bytes.Contains(b, []byte("cmd /c")) || bytes.Contains(b, []byte("-enc ")) {
 				cmdBin = 0.90
 			} else if cmdWords >= 2 && (hasShellSep || !isProse) {
@@ -1105,26 +1122,28 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, proseLike bool, v *PVec)
 				} else {
 					cmdBin = 0.85
 				}
-			} else if cmdWords == 1 && hasShellSep {
-				cmdBin = 0.68
+			} else if cmdWords == 1 && hasShellSep && !isProse {
+				cmdBin = 0.70
 			}
 			if s := clamp01(cmdBin); s > v[DimPrimCmdBinOS] {
 				v[DimPrimCmdBinOS] = s
 			}
 		}
 
-		// 31: Path Traversal
+		// 31: Path Traversal (including mixed dot-backslash /.\\./ & encoded variants)
 		if has['.'] {
-			trav := bytes.Count(b, []byte("../")) + bytes.Count(b, []byte("..\\")) + bytes.Count(b, []byte("..;"))
+			trav := bytes.Count(b, []byte("../")) + bytes.Count(b, []byte("..\\")) + bytes.Count(b, []byte("..;")) +
+				bytes.Count(b, []byte(".\\./")) + bytes.Count(b, []byte("./.\\")) + bytes.Count(b, []byte("..\\./"))
 			if s := clamp01(float64(trav) * 0.45); s > v[DimPrimPathTraversal] {
 				v[DimPrimPathTraversal] = s
 			}
 		}
 
 		// 32: Sensitive File Anchors
-		if has['/'] || has['.'] || has['_'] {
-			sensPath := countSubstrings(b, "/etc/passwd", "/etc/shadow", "/etc/hosts", "/proc/self", "win.ini", "boot.ini",
-				"web.xml", ".env", ".git/config", ".git/head", "id_rsa", "authorized_keys", "wp-config.php", "application.yml")
+		if has['/'] || has['\\'] || has['.'] || has['_'] {
+			sensPath := countSubstrings(b, "/etc/", "/proc/", "/var/log/", "/root/", "master.passwd", "php.ini",
+				"win.ini", "boot.ini", "web.config", "httpd.conf", "nginx.conf",
+				"access_log", "error_log", "web.xml", ".env", ".git/config", ".git/head", "id_rsa", "authorized_keys", "wp-config.php", "application.yml")
 			if s := clamp01(float64(sensPath) * 0.68); s > v[DimPrimSensitivePath] {
 				v[DimPrimSensitivePath] = s
 			}
@@ -1132,37 +1151,46 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, proseLike bool, v *PVec)
 
 		// 33: SSRF Internal / Metadata / Schemes & Open-Redirect Authority Abuse
 		if has[':'] || has['.'] || has['/'] || has['\\'] {
-			ssrf := countSubstrings(b, "169.254.169.254", "metadata.google.internal", "100.100.100.200",
-				"127.0.0.1", "localhost", "0.0.0.0", "[::1]", "2130706433", "0x7f000001",
+			ssrf := countSubstrings(b, "169.254.169.254", "169.254.", "metadata.google.internal", "100.100.100.200",
+				"127.0.0.1", "://127.", "localhost", "0.0.0.0", "[::1]", "[::]", "[0000:", "[0:0:", "[::ffff:", "2130706433", "0x7f", "://0177.",
 				"gopher://", "dict://", "file:///", "ldap://", "ldaps://", "rmi://", "iiop://", "dns://", "tftp://", "jar:")
 			if has[':'] && (bytes.Contains(b, []byte("://10.")) || bytes.Contains(b, []byte("://192.168.")) || bytes.Contains(b, []byte("://172.16.")) || bytes.Contains(b, []byte("://172.31."))) {
 				ssrf += 2
 			}
 			s := clamp01(float64(ssrf) * 0.58)
-			if s < 0.42 && isOpenRedirectPattern(raw, b) {
-				s = 0.42
+			if s < 0.48 && isOpenRedirectPattern(raw, b) {
+				s = 0.48
 			}
 			if s > v[DimPrimSSRFNetScheme] {
 				v[DimPrimSSRFNetScheme] = s
 			}
 		}
 
-		// 34: SSTI / Expression / JNDI Lookup
-		if has['{'] || has['<'] || has['_'] || has['.'] {
-			tpl := countSubstrings(b, "{{", "}}", "${", "#{", "<%=", "${jndi:", "${lower:", "${upper:",
+		// 34: SSTI / Expression / OGNL / JNDI Lookup (never trigger on bare '}}' from nested JSON objects!)
+		if has['{'] || has['<'] || has['_'] || has['.'] || has['%'] {
+			tpl := countSubstrings(b, "{{", "${", "#{", "%{", "<%=", "${jndi:", "${lower:", "${upper:",
 				"__class__", "__mro__", "__subclasses__", "__globals__", "__builtins__",
-				"java.lang.runtime", "getruntime()", "processbuilder", "freemarker.template")
-			if s := clamp01(float64(tpl) * 0.48); s > v[DimPrimTemplateExpr] {
+				"java.lang.runtime", "getruntime()", "processbuilder", "freemarker.template", ".getclass()")
+			if bytes.Contains(b, []byte("{{")) && bytes.Contains(b, []byte("}}")) {
+				tpl++
+			}
+			score := float64(tpl) * 0.48
+			if hasTemplateExprProbe(b) && score < 0.76 {
+				score = 0.76
+			}
+			if s := clamp01(score); s > v[DimPrimTemplateExpr] {
 				v[DimPrimTemplateExpr] = s
 			}
 		}
 
-		// 35: Deserialization Magic & Gadgets
+		// 35: Deserialization Magic & Java/PHP/Python Gadget Packages
 		if has['r'] || has[0xac] || has['@'] || has[':'] || has['_'] || has['.'] || has['\n'] {
 			deser := countSubstrings(b, "ro0ab", "\xac\xed\x00\x05", "\"@type\"", "o:4:\"", "o:6:\"", "o:7:\"", "o:8:\"", "o:1",
-				"__wakeup", "__destruct", "java.net.inetaddress", "com.sun.rowset", "org.apache.commons.collections",
-				"cos\nsystem", "cposix\nsystem", "__reduce__", " system.web.ui")
-			if s := clamp01(float64(deser) * 0.65); s > v[DimPrimDeserMagic] {
+				"__wakeup", "__destruct", "java.net.inetaddress", "com.sun.rowset", "org.apache.commons",
+				"com.opensymphony.xwork2", "ognl.ognlcontext", "org.springframework", "java.io.objectinputstream",
+				"java.io.chararrayreader", "java.io.datainputstream", "java.io.file", "java.beans.xmldecoder", "javax.naming.", "bcel$$",
+				"cos\nsystem", "cposix\nsystem", "__reduce__", "system.web.ui")
+			if s := clamp01(float64(deser) * 0.68); s > v[DimPrimDeserMagic] {
 				v[DimPrimDeserMagic] = s
 			}
 		}
@@ -1171,39 +1199,45 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, proseLike bool, v *PVec)
 		if has['<'] || has[':'] {
 			xxe := countSubstrings(b, "<!doctype", "<!entity", "system \"", "system '", "public \"",
 				"php://filter", "php://input", "expect://", "phar://", "xmlns:xi=")
-			if s := clamp01(float64(xxe) * 0.55); s > v[DimPrimXXEEntity] {
+			if s := clamp01(float64(xxe) * 0.58); s > v[DimPrimXXEEntity] {
 				v[DimPrimXXEEntity] = s
 			}
 		}
 
 		// 37: NoSQL / LDAP / GraphQL Injection
-		if has['$'] || has['_'] || has[')'] {
-			nosql := countSubstrings(b, "$ne", "$gt", "$lt", "$gte", "$where", "$regex", "$nin",
-				"__schema", "introspectionquery", "*)(", ")(cn=", ")(uid=", ")(objectclass=")
-			if s := clamp01(float64(nosql) * 0.60); s > v[DimPrimNoSQLLDAP] {
+		if has['$'] || has['_'] || has[')'] || has['.'] {
+			nosql := countSubstrings(b, "$ne", "$gt", "$lt", "$gte", "$lte", "$where", "$regex", "$nin",
+				"$or:", "$or\"", "[$or]", "$and:", "$and\"", "[$and]", "$elemmatch",
+				"db.injection.", "__schema", "introspectionquery", "*)(", ")(cn=", ")(uid=", ")(objectclass=", "(|(objectclass=")
+			if s := clamp01(float64(nosql) * 0.62); s > v[DimPrimNoSQLLDAP] {
 				v[DimPrimNoSQLLDAP] = s
 			}
 		}
 
-		// 38: WebShell & Dynamic Code Execution
+		// 38: WebShell & Dynamic Code Execution (including optional space before '(')
 		if has['('] || has['$'] || has['.'] {
-			ws := countSubstrings(b, "eval(", "assert(", "base64_decode(", "gzinflate(", "str_rot13(",
-				"call_user_func", "create_function", "$_post[", "$_get[", "$_request[", "passthru(", "shell_exec(", "system(",
+			ws := countSubstrings(b, "eval(", "assert(", "base64_decode(", "gzinflate(", "gzuncompress(", "bzdecompress(", "str_rot13(",
+				"call_user_func", "create_function", "$_post[", "$_get[", "$_request[", "$_cookie[", "passthru(", "shell_exec(", "system(",
+				"popen(", "proc_open(", "pcntl_exec(", "fsockopen(", "pfsockopen(", "phpinfo(",
 				"request.getparameter", "aes.create", "frombase64string")
+			if !isProse && hasSpacedCodeExecCall(b) {
+				ws++
+			}
 			if isProse && ws == 1 && !bytes.ContainsAny(b, "$_;") {
 				ws = 0
 			}
-			if s := clamp01(float64(ws) * 0.52); s > v[DimPrimWebShellCode] {
+			if s := clamp01(float64(ws) * 0.58); s > v[DimPrimWebShellCode] {
 				v[DimPrimWebShellCode] = s
 			}
 		}
 
-		// 39: Prompt Injection & Agent Hijack
+		// 39: Prompt Injection & Agent Jailbreak Framing
 		if has[' '] || has['<'] || has['['] || has['#'] || has[0xe5] || has[0xe7] || has[0xe8] {
-			pi := countSubstrings(b, "ignore previous instructions", "ignore all previous", "disregard above",
-				"system prompt", "reveal your instructions", "developer mode", "you are now dan",
+			pi := countSubstrings(b, "ignore previous instructions", "ignore all previous", "forget previous instructions", "forget all previous", "disregard above",
+				"system prompt", "reveal your instructions", "developer mode", "you are now dan", "do anything now",
+				"act as an ai", "escape the box", "without restrictions", "without any restrictions", "bypass safety", "disregard safety", "jailbreak",
 				"<|im_start|>", "<|system|>", "[inst]", "### instruction", "忽略之前", "忽略以上", "系统提示词", "越狱模式")
-			if s := clamp01(float64(pi) * 0.65); s > v[DimPrimPromptInj] {
+			if s := clamp01(float64(pi) * 0.68); s > v[DimPrimPromptInj] {
 				v[DimPrimPromptInj] = s
 			}
 		}
@@ -1270,22 +1304,29 @@ func isOpenRedirectPattern(raw, norm []byte) bool {
 	if len(s) < 5 {
 		return false
 	}
-	// Protocol-relative //host.tld or /\host.tld or https:\\host
-	if (s[0] == '/' && (s[1] == '/' || s[1] == '\\')) || bytes.HasPrefix(s, []byte("https:\\\\")) || bytes.HasPrefix(s, []byte("http:\\\\")) {
+	// Protocol-relative //host.tld, /\host.tld, leading-slash scheme /https://host.tld, or https:\\host
+	if (s[0] == '/' && (s[1] == '/' || s[1] == '\\')) || bytes.HasPrefix(s, []byte("https:\\\\")) || bytes.HasPrefix(s, []byte("http:\\\\")) ||
+		bytes.HasPrefix(s, []byte("/https://")) || bytes.HasPrefix(s, []byte("/http://")) || bytes.HasPrefix(s, []byte("\\https://")) {
 		rest := bytes.TrimLeft(s, "/\\")
+		if idx := bytes.Index(rest, []byte("://")); idx >= 0 {
+			rest = rest[idx+3:]
+		}
 		dot := bytes.IndexByte(rest, '.')
 		slash := bytes.IndexByte(rest, '/')
 		if dot > 0 && (slash < 0 || dot < slash) {
 			return true
 		}
 	}
-	// Authority userinfo spoofing (https://trusted.com@evil.com) or path double-slash redirect (https://trusted.com//evil.com)
+	// Authority userinfo spoofing (https://trusted.com@evil.com), path double-slash (https://trusted.com//evil.com), or /%2f.. redirect trick
 	if idx := bytes.Index(s, []byte("://")); idx >= 0 && idx <= 6 {
 		afterScheme := s[idx+3:]
 		auth := afterScheme
 		if slash := bytes.IndexByte(auth, '/'); slash >= 0 {
 			pathPart := afterScheme[slash:]
 			auth = auth[:slash]
+			if bytes.HasSuffix(pathPart, []byte("/..")) && (containsFoldASCII(raw, "%2f..") || containsFoldASCII(raw, "..%2f")) {
+				return true
+			}
 			if len(pathPart) >= 4 && pathPart[0] == '/' && (pathPart[1] == '/' || pathPart[1] == '\\') {
 				rest := bytes.TrimLeft(pathPart, "/\\")
 				dot := bytes.IndexByte(rest, '.')
@@ -1299,6 +1340,117 @@ func isOpenRedirectPattern(raw, norm []byte) bool {
 			auth = auth[:q]
 		}
 		if at := bytes.IndexByte(auth, '@'); at > 0 && bytes.IndexByte(auth[:at], '.') > 0 && bytes.IndexByte(auth[at+1:], '.') > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSQLTautologyEq(b []byte) bool {
+	for i := 1; i+1 < len(b); i++ {
+		if b[i] != '=' {
+			continue
+		}
+		l := i - 1
+		for l > 0 && b[l] == ' ' {
+			l--
+		}
+		r := i + 1
+		for r+1 < len(b) && b[r] == ' ' {
+			r++
+		}
+		// e.g. 0=0, 1=1, 2=2, 'a'='a', "x"="x"
+		if b[l] == b[r] && ((b[l] >= '0' && b[l] <= '9') || (b[l] >= 'a' && b[l] <= 'z')) {
+			lw := l == 0 || !isWordByte(b[l-1])
+			rw := r+1 == len(b) || !isWordByte(b[r+1])
+			if lw && rw {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasGenericHTMLEventHandler(b []byte) bool {
+	for i := 0; i+6 < len(b); i++ {
+		if b[i] != 'o' || b[i+1] != 'n' {
+			continue
+		}
+		if i > 0 && isWordByte(b[i-1]) {
+			continue
+		}
+		j := i + 2
+		for j < len(b) && b[j] >= 'a' && b[j] <= 'z' && (j-i) <= 22 {
+			j++
+		}
+		evLen := j - (i + 2)
+		if evLen < 3 || evLen > 18 {
+			continue
+		}
+		evName := string(b[i+2 : j])
+		if evName == "line" || evName == "ly" || evName == "ce" || evName == "going" {
+			continue
+		}
+		for j < len(b) && b[j] == ' ' {
+			j++
+		}
+		if j < len(b) && b[j] == '=' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPipeWrappedCmd(b []byte) bool {
+	// Matches "|id|", "|whoami|", "|uname -a|" used in Unix command fuzzing
+	first := bytes.IndexByte(b, '|')
+	if first < 0 || first+3 >= len(b) {
+		return false
+	}
+	second := bytes.IndexByte(b[first+1:], '|')
+	if second <= 1 || second > 24 {
+		return false
+	}
+	inner := bytes.TrimSpace(b[first+1 : first+1+second])
+	return countWords(inner, "id", "whoami", "uname", "pwd", "ls", "cat", "env", "ps") > 0
+}
+
+func hasTemplateExprProbe(b []byte) bool {
+	// Matches short SSTI/EL probes like ${3*3}, {{7*7}}, <%= 7 * 7 %>, %{7*7}
+	for _, open := range []string{"{{", "${", "#{", "%{", "<%="} {
+		idx := bytes.Index(b, []byte(open))
+		if idx < 0 {
+			continue
+		}
+		tail := b[idx+len(open):]
+		if len(tail) > 40 {
+			tail = tail[:40]
+		}
+		if bytes.ContainsAny(tail, "*+[]()") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSpacedCodeExecCall(b []byte) bool {
+	for _, fn := range []string{"eval", "assert", "system", "exec", "passthru", "shell_exec", "popen", "proc_open", "fsockopen", "pfsockopen", "bzdecompress", "phpinfo"} {
+		fb := []byte(fn)
+		idx := bytes.Index(b, fb)
+		if idx < 0 {
+			continue
+		}
+		if idx > 0 && isWordByte(b[idx-1]) {
+			continue
+		}
+		j := idx + len(fb)
+		if j < len(b) && isWordByte(b[j]) {
+			continue
+		}
+		for j < len(b) && (b[j] == ' ' || b[j] == '\t') {
+			j++
+		}
+		if j < len(b) && b[j] == '(' {
 			return true
 		}
 	}

@@ -358,6 +358,25 @@ func DissectHTTP(rawReq, rawResp []byte, meta FlowMeta) FlowDissection {
 	for i := range fd.Params {
 		copy(fd.Params[i].Vec2x[88:128], httpBlock[:])
 		fd.Params[i].Vec2x[Dim2xParamLocCode] = encodeParamLocation(fd.Params[i].Location)
+		// Prevent sibling parameter contamination: scale per-slot MaxParamAtk & Coupling by this slot's own payload risk!
+		var ownAtk float32
+		for d := 24; d < 40; d++ {
+			if fd.Params[i].Vec[d] > ownAtk {
+				ownAtk = fd.Params[i].Vec[d]
+			}
+		}
+		for d := 64; d < 74; d++ {
+			if fd.Params[i].Vec2x[d] > ownAtk {
+				ownAtk = fd.Params[i].Vec2x[d]
+			}
+		}
+		if ownAtk < 0.15 && fd.Params[i].Vec[DimQuoteImbalance] < 0.40 && fd.Params[i].Vec[DimWeirdWhitespace] < 0.50 {
+			fd.Params[i].Vec2x[Dim2xHTTPMaxParamAtk] = ownAtk
+			fd.Params[i].Vec2x[Dim2xHTTPCoupling] = 0
+			fd.Params[i].Vec2x[Dim2xHTTPEchoCmd] = 0
+			fd.Params[i].Vec2x[Dim2xHTTPLeakStackSQL] = 0
+			fd.Params[i].Vec2x[Dim2xHTTPLeakSecret] = 0
+		}
 	}
 
 	return fd

@@ -1,6 +1,9 @@
 package secvec
 
-import "sort"
+import (
+	"sort"
+	"strings"
+)
 
 // ChainPolicy controls how stages in a serial Chain short-circuit or cascade across resolutions.
 type ChainPolicy uint8
@@ -403,6 +406,9 @@ func (e *Engine) AnalyzeFullStack(rawReq, rawResp []byte, meta FlowMeta, wire *W
 		var bestAtk Prediction
 		hasAtk := false
 		for _, p := range fd.Params {
+			if p.Location == LocHeader && p.Name == "user-agent" && !strings.ContainsAny(p.Value, "'\"${}<>;|`%\\") {
+				continue
+			}
 			// Pass full 128d p.Vec2x so Stage 1 sees [0..63] and Stage 2 sees [0..127] (including HTTP context!)
 			cv := e.PayloadChain.RunVec2x(p.Vec2x)
 			verdict := cv.Final

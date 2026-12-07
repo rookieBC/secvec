@@ -5,13 +5,81 @@
 package main
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/yaklang/secvec"
 )
+
+type wildBenchEntry struct {
+	ID             string `json:"id"`
+	Label          string `json:"label"`
+	Split          string `json:"split"`
+	IsHardNegative bool   `json:"is_hard_negative"`
+	Payload        string `json:"payload"`
+}
+
+// loadWildTrainSamples loads only the "wild_train" split from examples/datasets/wild_github_benchmark.jsonl
+// (leaving "wild_holdout" 100% untouched for zero-leak external evaluation) while filtering out
+// degenerate <=5B fuzz chars or bare clean baseline probes inside raw fuzzing wordlists.
+func loadWildTrainSamples() []secvec.Sample {
+	p := filepath.Join("examples", "datasets", "wild_github_benchmark.jsonl")
+	f, err := os.Open(p)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	var out []secvec.Sample
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var rec wildBenchEntry
+		if err := json.Unmarshal(line, &rec); err != nil || rec.Split != "wild_train" {
+			continue
+		}
+		meta := secvec.LookupClassMeta(rec.Label)
+		raw := strings.TrimSpace(rec.Payload)
+		p4 := secvec.EmbedPayload4xString(rec.Payload)
+		if meta.IsAttack {
+			// Hygiene guard: raw GitHub fuzzing wordlists include baseline clean identifiers/URLs/XML probes.
+			// Only admit wild attack lines that carry genuine primitive or structural breakout evidence so we never poison clean scalars/identifiers!
+			if len(raw) < 6 || p4[secvec.DimAlphaIdentPurity] >= 0.75 || p4[secvec.DimNumericPurity] >= 0.75 || p4[secvec.DimHashLike] >= 0.80 {
+				continue
+			}
+			if p4[secvec.Dim2xSuppressSafeURI] > 0.4 || p4[secvec.Dim2xSuppressCleanStruct] > 0.4 {
+				continue
+			}
+			if (p4[secvec.Dim2xSuppressProse] > 0.4 || p4[secvec.Dim2xSuppressCodeDoc] > 0.4) && p4[secvec.DimPrimPromptInj] < 0.4 {
+				continue
+			}
+			var maxSig float32
+			for d := 24; d <= 39; d++ {
+				if p4[d] > maxSig {
+					maxSig = p4[d]
+				}
+			}
+			for d := 64; d <= 73; d++ {
+				if p4[d] > maxSig {
+					maxSig = p4[d]
+				}
+			}
+			if maxSig < 0.35 && p4[secvec.DimQuoteImbalance] < 0.55 && p4[secvec.DimWeirdWhitespace] < 0.75 {
+				continue
+			}
+		}
+		out = append(out, secvec.NewSampleSlice(rec.Label, p4[:], rec.IsHardNegative))
+	}
+	return out
+}
 
 func main() {
 	if err := os.MkdirAll("assets", 0755); err != nil {
@@ -20,6 +88,11 @@ func main() {
 
 	// ==================== 1. Payload Benchmark: 64d vs 128d vs 256d + Downgrade ====================
 	pTrain, pHold := secvec.BuildPayloadBenchmarkDataset()
+	wildTrain := loadWildTrainSamples()
+	if len(wildTrain) > 0 {
+		fmt.Printf("Augmented Payload Training Set with %d real-world wild GitHub/CRS/CVE samples (wild_holdout strictly excluded)\n", len(wildTrain))
+		pTrain = append(pTrain, wildTrain...)
+	}
 	reqTrain, reqHold, respTrain, respHold, tfcTrain, tfcHold := secvec.BuildFlowBenchmarkDataset()
 	wTrain, wHold := secvec.BuildWireBenchmarkDataset()
 	grandTotal := len(pTrain) + len(pHold) + len(reqTrain) + len(reqHold) + len(respTrain) + len(respHold) + len(tfcTrain) + len(tfcHold) + len(wTrain) + len(wHold)
@@ -44,7 +117,7 @@ func main() {
 	cfg128.InputDim = secvec.DimPVec2x
 	cfg128.HiddenDim = 80
 	cfg128.Epochs = 95
-	cfg128.HardNegBoost = 2.6
+	cfg128.HardNegBoost = 3.2
 	cfg128.MatryoshkaWeight = 0.32
 	m128, err := secvec.Train(pTrain, cfg128)
 	if err != nil {

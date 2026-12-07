@@ -27,11 +27,14 @@
 12. TCP `<16B` 微小分片 + HTTP `1-byte` Chunked 拆分绕过 WAF（`WireFragmentBypass`）
 13. 5 秒受控抖动周期 C2 心跳 + DGA 随机域名 + 自签名证书（`WireC2Beacon`）
 14. UDP 53 超长高熵子域名 DNS `TXT` 隐蔽外带隧道（`WireDNSTunnel`）
-15. Redis `6379` 端口未授权 RESP 协议写定时任务原始 TCP 字节流（`WireRawProtoExploit`）
+30. Redis `6379` 端口未授权 RESP 协议写定时任务原始 TCP 字节流（`WireRawProtoExploit`）
+
+### 1.3 [`datasets/wild_github_benchmark.jsonl`](./datasets/wild_github_benchmark.jsonl)
+从 GitHub 公共安全仓库（`danielmiessler/SecLists`、`swisskyrepo/PayloadsAllTheThings`、`coreruleset/coreruleset` OWASP CRS 回归测试、`toramanemre/log4j-rce-detect-waf-bypass`）与 `projectdiscovery/nuclei-templates` 真实历史 CVE 模板、OpenAPI 规范抽取的 **1,375 条去重野生评测集**（按 SHA-256 确定性切分为 `wild_train` 与完全隔离未参与训练的 `wild_holdout`），专门用于检验真实野生检出率并透明盘点静态单值向量的漏报物理边界。
 
 ---
 
-## 2. 三步实战教程与运行方式
+## 2. 四步实战教程与运行方式
 
 在仓库根目录直接通过 `go run` 运行：
 
@@ -62,3 +65,11 @@ go run ./examples/03_http_and_wire_pipeline
 1. **单遍零依赖 HTTP 解剖（`DissectHTTP`）**：自动拆解 Path 动态段、Query、Header、Cookie 与 JSON/Form 叶子参数，同时构造“单参数 + 所属 HTTP 上下文 `PVec2x`”与“整包 Max-Margin 聚合 `PVec2x`”。
 2. **多分辨率串行级联（`CascadeFunnel`）**：`FastScalarGate` 秒放干净数字/UUID → `64d` 初筛 → 命中疑似敏感词时自动级联至 `128d` 结合 `suppress_prose` 与浏览器/200 上下文消除误报 → 存在 `WireInput` 时输出 `256d WireClass` 传输层定性。
 3. **无监督流量聚类打标（`ClusterAndTag2x`）**：无需任何标签，直接将多条 `128d` 流量向量按业务与攻击形态自动聚簇并生成可读 `AutoTag`。
+
+### 教程 04：GitHub 多仓库野生 Payload 盲测与漏报根因审计
+```bash
+go run ./examples/04_wild_github_audit -split=wild_holdout -show=3
+```
+**核心讲解点**：
+- 对完全未参与训练的 `wild_holdout` 外部野生测试集执行逐类威胁检出率（Threat Detection Recall）、精确家族命中率、正常样本误报率评测；
+- 自动对每一条未报出样本（False Negatives）进行白盒维度诊断归因（区分“极短单字符微探针”、“混入公共字典的无害基线探针如标准 URL/空 XML”、“纯文件名枚举”与“散文式无越狱词间接诱导”）。
