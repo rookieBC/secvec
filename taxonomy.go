@@ -1,11 +1,13 @@
 package secvec
 
-// SpaceKind distinguishes between payload/parameter vectors and HTTP flow vectors.
+// SpaceKind identifies the target protocol tier / semantic domain of a Model
+// within the unified nested PVec(64) ⊂ PVec2x(128) ⊂ PVec4x(256) hierarchy.
 type SpaceKind uint8
 
 const (
-	SpacePayload SpaceKind = 1
-	SpaceFlow    SpaceKind = 2
+	SpacePayload SpaceKind = 1 // L7 payload & parameter vector space (64d or 128d)
+	SpaceFlow    SpaceKind = 2 // HTTP application & Req/Resp interaction space (128d PVec2x)
+	SpaceWire    SpaceKind = 3 // Full stack L4/TLS/Session/Raw-proto space (256d PVec4x)
 )
 
 func (s SpaceKind) String() string {
@@ -13,55 +15,57 @@ func (s SpaceKind) String() string {
 	case SpacePayload:
 		return "payload"
 	case SpaceFlow:
-		return "flow"
+		return "http_flow"
+	case SpaceWire:
+		return "transport_wire"
 	default:
-		return "unknown"
+		return "unified"
 	}
 }
 
-// ClassMeta describes a target classification label along with its security taxonomy
+// ClassMeta describes a classification label and its standard security taxonomy
 // mappings (CWE and MITRE ATT&CK).
 type ClassMeta struct {
-	Name        string `json:"name"`
-	Category    string `json:"category"`              // "attack", "benign", "request", "response", "traffic"
-	IsAttack    bool   `json:"is_attack"`             // true if security threat / anomaly
-	Severity    uint8  `json:"severity"`              // 0=info/benign, 1=low, 2=medium, 3=high, 4=critical
-	CWE         string `json:"cwe,omitempty"`         // e.g. "CWE-89"
-	AttackID    string `json:"attack_id,omitempty"`   // MITRE ATT&CK technique, e.g. "T1190"
+	Name         string `json:"name"`
+	Category     string `json:"category"`                // "attack", "benign", "request", "response", "traffic", "wire"
+	IsAttack     bool   `json:"is_attack"`               // true if security threat / anomaly
+	Severity     uint8  `json:"severity"`                // 0=info/benign, 1=low, 2=medium, 3=high, 4=critical
+	CWE          string `json:"cwe,omitempty"`           // e.g. "CWE-89"
+	AttackID     string `json:"attack_id,omitempty"`     // MITRE ATT&CK technique, e.g. "T1190"
 	AttackTactic string `json:"attack_tactic,omitempty"` // MITRE ATT&CK tactic, e.g. "TA0001"
-	Description string `json:"description,omitempty"`
+	Description  string `json:"description,omitempty"`
 }
 
 // Predefined PayloadClass names (16 Attack Vectors + 8 Benign Anchors).
 const (
-	ClassSQLi               = "AtkSQLi"
-	ClassXSS                = "AtkXSS"
-	ClassCMDi               = "AtkCMDi"
-	ClassPathTraversal      = "AtkPathTraversal"
-	ClassSSTI               = "AtkSSTI"
-	ClassSSRF               = "AtkSSRF"
-	ClassDeserialization    = "AtkDeserialization"
-	ClassJNDI               = "AtkJNDI"
-	ClassXXE                = "AtkXXE"
-	ClassCodeWebShell       = "AtkCodeWebShell"
-	ClassNoSQLiLDAPi        = "AtkNoSQLiLDAPi"
-	ClassCRLF               = "AtkCRLF"
-	ClassOpenRedirect       = "AtkOpenRedirect"
-	ClassAuthTamper         = "AtkAuthTamper"
-	ClassPromptInjection    = "AtkPromptInjection"
-	ClassSuspiciousObfusc   = "SuspiciousObfuscation"
+	ClassSQLi             = "AtkSQLi"
+	ClassXSS              = "AtkXSS"
+	ClassCMDi             = "AtkCMDi"
+	ClassPathTraversal    = "AtkPathTraversal"
+	ClassSSTI             = "AtkSSTI"
+	ClassSSRF             = "AtkSSRF"
+	ClassDeserialization  = "AtkDeserialization"
+	ClassJNDI             = "AtkJNDI"
+	ClassXXE              = "AtkXXE"
+	ClassCodeWebShell     = "AtkCodeWebShell"
+	ClassNoSQLiLDAPi      = "AtkNoSQLiLDAPi"
+	ClassCRLF             = "AtkCRLF"
+	ClassOpenRedirect     = "AtkOpenRedirect"
+	ClassAuthTamper       = "AtkAuthTamper"
+	ClassPromptInjection  = "AtkPromptInjection"
+	ClassSuspiciousObfusc = "SuspiciousObfuscation"
 
-	ClassBenignNumeric      = "BenignNumeric"
-	ClassBenignAlphaIdent   = "BenignAlphaIdent"
-	ClassBenignHashUUID     = "BenignHashUUID"
-	ClassBenignTokenB64     = "BenignTokenB64"
-	ClassBenignStructured   = "BenignStructured"
-	ClassBenignURIPath      = "BenignURIPath"
-	ClassBenignContact      = "BenignContact"
-	ClassBenignNaturalText  = "BenignNaturalText"
+	ClassBenignNumeric     = "BenignNumeric"
+	ClassBenignAlphaIdent  = "BenignAlphaIdent"
+	ClassBenignHashUUID    = "BenignHashUUID"
+	ClassBenignTokenB64    = "BenignTokenB64"
+	ClassBenignStructured  = "BenignStructured"
+	ClassBenignURIPath     = "BenignURIPath"
+	ClassBenignContact     = "BenignContact"
+	ClassBenignNaturalText = "BenignNaturalText"
 )
 
-// Predefined RequestClass names.
+// Predefined HTTP RequestClass names (evaluated on 128d PVec2x).
 const (
 	ReqAuthLogin     = "ReqAuthLogin"
 	ReqAdminControl  = "ReqAdminControl"
@@ -73,7 +77,7 @@ const (
 	ReqStaticAsset   = "ReqStaticAsset"
 )
 
-// Predefined ResponseClass names.
+// Predefined HTTP ResponseClass names (evaluated on 128d PVec2x).
 const (
 	RespNormalAPI        = "RespNormalAPI"
 	RespNormalPage       = "RespNormalPage"
@@ -86,7 +90,7 @@ const (
 	RespAbnormalDump     = "RespAbnormalDump"
 )
 
-// Predefined TrafficClass names (combined Request + Response behavior).
+// Predefined bidirectional HTTP TrafficClass names (evaluated on 128d PVec2x).
 const (
 	TfcNormalUser       = "TfcNormalUser"
 	TfcNormalAPIClient  = "TfcNormalAPIClient"
@@ -96,6 +100,18 @@ const (
 	TfcExploitSucceeded = "TfcExploitSucceeded"
 	TfcSensitiveLeak    = "TfcSensitiveLeak"
 	TfcAIAgentProbe     = "TfcAIAgentProbe"
+)
+
+// Predefined L4/TLS/Session/Raw-Protocol WireClass names (evaluated on 256d PVec4x).
+const (
+	WireNormal          = "WireNormal"
+	WireFragmentBypass  = "WireFragmentBypass"
+	WireC2Beacon        = "WireC2Beacon"
+	WireDNSTunnel       = "WireDNSTunnel"
+	WireSlowDoS         = "WireSlowDoS"
+	WireRawProtoExploit = "WireRawProtoExploit"
+	WireReconSweep      = "WireReconSweep"
+	WireAIAgentSession  = "WireAIAgentSession"
 )
 
 var builtinTaxonomy = map[string]ClassMeta{
@@ -186,10 +202,10 @@ var builtinTaxonomy = map[string]ClassMeta{
 	ClassBenignAlphaIdent:  {Name: ClassBenignAlphaIdent, Category: "benign", Description: "Clean alphabetic word, enum, or identifier"},
 	ClassBenignHashUUID:    {Name: ClassBenignHashUUID, Category: "benign", Description: "Hex hash (MD5/SHA) or standard UUID"},
 	ClassBenignTokenB64:    {Name: ClassBenignTokenB64, Category: "benign", Description: "Standard Base64 value or well-formed JWT"},
-	ClassBenignStructured:  {Name: ClassBenignStructured, Category: "benign", Description: "Benign JSON, XML, or key-value parameter"},
+	ClassBenignStructured:  {Name: ClassBenignStructured, Category: "benign", Description: "Benign JSON, XML, GraphQL, or key-value parameter"},
 	ClassBenignURIPath:     {Name: ClassBenignURIPath, Category: "benign", Description: "Normal relative/absolute URL or benign file path"},
 	ClassBenignContact:     {Name: ClassBenignContact, Category: "benign", Description: "Standard email address, phone, or date/time"},
-	ClassBenignNaturalText: {Name: ClassBenignNaturalText, Category: "benign", Description: "Natural human prose (English/CJK sentences, normal search queries)"},
+	ClassBenignNaturalText: {Name: ClassBenignNaturalText, Category: "benign", Description: "Natural human prose, technical documentation, or search query"},
 
 	// --- Request Classes ---
 	ReqAuthLogin:     {Name: ReqAuthLogin, Category: "request", Description: "Authentication, login, OAuth token exchange, session endpoint"},
@@ -221,6 +237,46 @@ var builtinTaxonomy = map[string]ClassMeta{
 	TfcExploitSucceeded: {Name: TfcExploitSucceeded, Category: "traffic", IsAttack: true, Severity: 4, CWE: "CWE-94", AttackID: "T1190", AttackTactic: "TA0002", Description: "Confirmed/High-risk compromise: inbound exploit coupled with command echo or error/data dump"},
 	TfcSensitiveLeak:    {Name: TfcSensitiveLeak, Category: "traffic", IsAttack: true, Severity: 4, CWE: "CWE-200", AttackID: "T1552", AttackTactic: "TA0006", Description: "Sensitive config, secret, stack trace, or bulk record disclosure"},
 	TfcAIAgentProbe:     {Name: TfcAIAgentProbe, Category: "traffic", IsAttack: true, Severity: 3, CWE: "CWE-284", AttackID: "T1595.002", AttackTactic: "TA0043", Description: "Autonomous AI agent probing metadata/debug/API endpoints with non-browser fingerprint"},
+
+	// --- Transport / TLS / Session / Raw Protocol Wire Classes (256d PVec4x) ---
+	WireNormal: {
+		Name: WireNormal, Category: "wire", Description: "Normal TCP/TLS/HTTP session transport behavior",
+	},
+	WireFragmentBypass: {
+		Name: WireFragmentBypass, Category: "wire", IsAttack: true, Severity: 3,
+		CWE: "CWE-444", AttackID: "T1027", AttackTactic: "TA0005",
+		Description: "Tiny TCP segmentation or 1-byte HTTP chunked transfer WAF/IDS evasion",
+	},
+	WireC2Beacon: {
+		Name: WireC2Beacon, Category: "wire", IsAttack: true, Severity: 4,
+		CWE: "CWE-506", AttackID: "T1071.001", AttackTactic: "TA0011",
+		Description: "Periodic low-jitter C2 heartbeat beacon or DGA/self-signed TLS channel",
+	},
+	WireDNSTunnel: {
+		Name: WireDNSTunnel, Category: "wire", IsAttack: true, Severity: 4,
+		CWE: "CWE-300", AttackID: "T1071.004", AttackTactic: "TA0011",
+		Description: "High-entropy long-label DNS covert tunnel / data exfiltration",
+	},
+	WireSlowDoS: {
+		Name: WireSlowDoS, Category: "wire", IsAttack: true, Severity: 3,
+		CWE: "CWE-400", AttackID: "T1499.001", AttackTactic: "TA0040",
+		Description: "Slowloris / RUDY / zero-window connection exhaustion attack",
+	},
+	WireRawProtoExploit: {
+		Name: WireRawProtoExploit, Category: "wire", IsAttack: true, Severity: 4,
+		CWE: "CWE-306", AttackID: "T1210", AttackTactic: "TA0008",
+		Description: "Direct binary/cleartext service exploitation (Redis RESP, JRMP/RMI, JDWP, SMB, MySQL, SOCKS)",
+	},
+	WireReconSweep: {
+		Name: WireReconSweep, Category: "wire", IsAttack: true, Severity: 2,
+		CWE: "CWE-200", AttackID: "T1046", AttackTactic: "TA0043",
+		Description: "High-burst SYN/RST port scan or high-4xx multi-path enumeration sweep",
+	},
+	WireAIAgentSession: {
+		Name: WireAIAgentSession, Category: "wire", IsAttack: true, Severity: 3,
+		CWE: "CWE-284", AttackID: "T1595.002", AttackTactic: "TA0043",
+		Description: "Autonomous LLM hacker session: inference-like think pauses coupled with clue-following jumps",
+	},
 }
 
 // LookupClassMeta returns the built-in ClassMeta for a known class name,
@@ -230,4 +286,22 @@ func LookupClassMeta(name string) ClassMeta {
 		return m
 	}
 	return ClassMeta{Name: name, Category: "custom"}
+}
+
+// AllAttackPayloadClasses returns the 16 canonical attack payload class names.
+func AllAttackPayloadClasses() []string {
+	return []string{
+		ClassSQLi, ClassXSS, ClassCMDi, ClassPathTraversal,
+		ClassSSTI, ClassSSRF, ClassDeserialization, ClassJNDI,
+		ClassXXE, ClassCodeWebShell, ClassNoSQLiLDAPi, ClassCRLF,
+		ClassOpenRedirect, ClassAuthTamper, ClassPromptInjection, ClassSuspiciousObfusc,
+	}
+}
+
+// AllBenignPayloadClasses returns the 8 canonical benign payload class names.
+func AllBenignPayloadClasses() []string {
+	return []string{
+		ClassBenignNumeric, ClassBenignAlphaIdent, ClassBenignHashUUID, ClassBenignTokenB64,
+		ClassBenignStructured, ClassBenignURIPath, ClassBenignContact, ClassBenignNaturalText,
+	}
 }

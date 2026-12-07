@@ -1,0 +1,200 @@
+# `secvec` 256 维三层套娃向量：可解释性标注与核心算法白皮书
+
+> **维护契约（Single Source of Truth）**：本文档与 [`dims.go`](../dims.go) 中的 `AllDimSpecs()` 保持严格一一对应，并受单元测试 `TestDimensionDocSync` 自动守护——任何对 `0..255` 维名称、层级或可解释性分类的修改，必须同步更新本文档，否则 `go test ./...` 将直接报错失败。
+
+---
+
+## 1. 全局设计总览：哪些维度可解释，哪些不可解释？
+
+`secvec` 采用**协议栈嵌套套娃（Matryoshka）架构**：
+
+$$\text{PVec}(64) \subset \text{PVec2x}(128) \subset \text{PVec4x}(256)$$
+
+我们将全部 `256` 个坐标严格划分为三类**可解释性等级（`Interpretability`）**：
+
+1. **`whitebox`（白盒显式可直读，值域 `[0.0, 1.0]`）**：每个维度对应一个人类安全专家一眼能读懂的物理量、语法异常度或安全原语强度，`0` 代表无该特征，越接近 `1` 特征越显著。
+2. **`greybox`（灰盒半可解释序列频谱，值域 `[-1.0, 1.0]`）**：对语法词性跳转、HTTP 结构块顺序或数据包方向×长度转移矩阵做固定 Walsh-Hadamard 正交压缩后的频谱分量。**人眼无法直接心算单个浮点数的字面含义**，但其数学物理意义明确——代表输入流的“语法/交互节奏心电图”，用于抓无关键字变形绕过。
+3. **`opaque`（黑盒机器全息指纹，块内单位 L2 范数 `[-1.0, 1.0]`）**：基于 SplitMix64 带符号随机哈希（Signed Feature Hashing / Johnson-Lindenstrauss Sketch）将成百上千个字节 N-gram、跳字（Skip-gram）或路由/协议骨架词元叠加投影到定长桶中。**人类完全不可直读**，但根据 JL 保距引理，任意未知 0-day 载荷或同族 API 只要共享局部子串/结构片段，在这组维度上的余弦相似度就会天然聚拢——**它是无监督聚类（`ClusterAndTag`）与小样本增量学习（`LearnIncremental`）的核心底座**。
+
+### 三种向量尺寸的可解释性维度统计表
+
+| 向量类型 | 维度范围 | 覆盖协议栈范围 | 白盒可读 (`whitebox`) | 灰盒频谱 (`greybox`) | 机器指纹 (`opaque`) | 可解释占比 (白盒) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`PVec` (`Vec64`)** | `[0..63]` (64d) | L7 核心 Payload 层 | **40 维** (`[0..39]`) | **8 维** (`[40..47]`) | **16 维** (`[48..63]`) | **62.5%** |
+| **`PVec2x`** | `[0..127]` (128d) | `PVec` + 扩展载荷精判 + HTTP 应用交互层 | **86 维** (`+46`：`[64..79]`, `[88..117]`) | **10 维** (`+2`：`[118..119]`) | **32 维** (`+16`：`[80..87]`, `[120..127]`) | **67.2%** |
+| **`PVec4x`** | `[0..255]` (256d) | `PVec2x` + L4/TLS/时序/底层协议 + 宽桶全息层 | **134 维** (`+48`：`[128..175]`) | **26 维** (`+16`：`[176..191]`) | **96 维** (`+64`：`[192..255]`) | **52.3%** |
+
+---
+
+## 2. 前置核心机制：分层独立定标与三遍有界规范化
+
+### 2.1 严格前缀恒等与分层独立定标（Tier-Local Scaling）
+- **原始向量前缀恒等**：每个 64 维层块（`[0..63]`、`[64..127]`、`[128..191]`、`[192..255]`）只依赖所属协议层输入独立求值，绝不跨层除以全局模长。因此 `p4x.To2x() == p2x`、`p2x.ToPVec() == pvec` 满足**比特级恒等**。
+- **正交零填充升级**：调用 `pvec.Upgrade2x()` 或 `p2x.Upgrade4x()` 时，高维协议块置 `0`，其存在掩码位 `has_http_ctx` (`d[88]`) 与 `has_transport_ctx` (`d[128]`) 自动为 `0`。
+- **活跃子空间加权余弦（`WeightedActiveCosine`）**：在 `TierUnitInto` 中，每个 `64d` 块独立归一化为单位模长（全零未采集块保持全 `0`）。计算查询向量 $u_q$ 与原型 $u_p$ 的相似度时，若 $u_q$ 的某个高阶 `64d` 块能量为 `0`，自动将该块从分母范数中屏蔽，确保低维向量零填充送入高维模型时不会遭受 $1/\sqrt{K}$ 的模长稀释惩罚。
+
+### 2.2 头尾双保留窗口与三遍有界解码器（`canonical.go`）
+1. **防超长填充绕过（Head + Tail Window）**：当输入超过 `1024` 字节时，截取 **前 `768` 字节 + 空格分隔 + 末尾 `256` 字节**（同时 `d[8] payload_len_log` 仍按原始真实总长度计算），防止攻击者用数千字节正常字符把恶意载荷推入盲区。
+2. **三遍按需解码（`decodePass × 3`）**：若首遍扫描未触发任何编码转义则零开销直接返回；否则最多执行 3 遍解码以剥离多重嵌套混淆：
+   - 百分号编码 `%XX` 与 IIS Unicode `%u00XX`；
+   - 反斜杠十六进制/Unicode 转义 `\xXX`、`\u00XX`；
+   - HTML 命名实体（`&lt;` `&gt;` `&quot;` `&apos;` `&amp;`）与十进制/十六进制数值实体（`&#60;`、`&#x3c;`）；
+   - SQL 版本内联注释 `/*!50000UNION*/`（剥壳保留内部关键字）与普通 `/*...*/` 内联注释（折叠为单空格并累计 `commentHits`）；
+   - Log4j / EL 单字符查找混淆 `${lower:x}`、`${upper:x}`、`${::-x}`、`${env:FOO:-x}`（展开还原为字符 `x`，使 `${${lower:j}ndi:...}` 还原为 `${jndi:...}`）；
+   - **高置信 Base64 内窥（`tryDecodeBase64Peek`）**：若检测到长度 `16..512` 且混合大小写/数字/填充符的连续 Base64 片段，自动解码至独立栈缓冲区，若可打印 ASCII 占比 $\ge 72\%$ 或命中 Java 序列化魔数 `0xACED`，则同步送入安全原语探针与 N-gram 指纹合并。
+
+---
+
+## 3. Tier 1：`PVec [0..63]`（L7 核心 Payload 层）逐维详解
+
+### 3.1 Group 1A `[0..7]`：形态与数据类型纯净度（`whitebox` 可解释）
+
+| 索引 | 指标名 | 中文名 | 精确计算算法与抗绕过设计 |
+| --- | --- | --- | --- |
+| `0` | `numeric_purity` | 纯数字度 | 去首尾空白后：严格十进制整数给 `1.0`；合法带符号单小数点浮点数给 `0.90`；布尔字面量 `true/false` 给 `0.80`。**破戒断崖惩罚**：一旦混入任何非数字字符（如 `"10086'"`），上限骤降为 $\text{clamp}_{0,1}(0.42 \times N_{\text{digit}}/L)$（`"10086'"` 立刻跌至 `0.35`）。 |
+| `1` | `alpha_ident_purity` | 纯字母/标识符度 | 全 ASCII 字母给 `1.0`；仅含 `[a-zA-Z0-9_-]` 的干净标识符给 `0.85`（若长度 $\ge 16$ 且数字过半则降为 `0.35` 让位给 Hash/UUID）；纯字母加空格短语给 `0.65`；混入特殊符号则降为 $0.35 \times N_{\text{alpha}}/L$。 |
+| `2` | `hash_like` | Hash/UUID拟态 | 标准 36 位 `8-4-4-4-12` 十六进制 UUID 给 `1.0`；长度 $\ge 16$、全字符属于 `[0-9a-fA-F]` **且同时包含数字与字母**（避免纯数字串或纯英文单词误判）时，命中标准摘要长度 `{16,24,32,40,48,56,64,96,128}` 给 `0.98`，其余偶数长度给 `0.80`。 |
+| `3` | `b64_jwt_like` | Base64/JWT拟态 | 以 `eyJ` 开头且由两个 `.` 分隔合法 Base64URL 字符的三段式 JWT 给 `1.0`；长度 $\ge 12$、全字符落在 Base64 表且兼具大写+小写+(数字或 `=` 填充)时，基础分 `0.72` + 4字节对齐 `+0.18` + 尾部 `=` `+0.10`。 |
+| `4` | `structured_data_like` | 结构化KV/JSON度 | 首尾为 `{...}` 或 `[...]` 且含 `:`/`,`/`"` 给 `0.95`；首尾为 `<...>` 且含闭合标签 `</` 给 `0.85`；含 $\ge 2$ 个 `=` 与 $\ge 1$ 个 `&` 且不含空白引号尖括号的标准 Query 串给 `0.85`。 |
+| `5` | `uri_path_like` | URL/文件路径度 | 以 `http(s)://`、`ws(s)://`、`ftp://`、`file://` 开头且无空格给 `0.96`；以 `/`、`./`、`../` 开头无空格且不含 `<>` 给 `0.88`；含 $\ge 2$ 个 `/` 或 `\` 且无空白给 `0.72 / 0.68`。 |
+| `6` | `natural_text_like` | 自然语言度 | 合法 UTF-8 前提下：含 $\ge 6$ 个多字节 UTF-8 字节（如中文）且特殊符号率 $< 15\%$ 时给 $0.65 + 0.35 \times R_{\text{high}}$；英文多词（空格 $\ge 1$、字母 $\ge 50\%$、符号率 $< 12\%$）且元音占字母比落在自然区间 `[0.22, 0.58]` 时给 $\text{clamp}_{0,1}(0.60 + 2.0 \times R_{\text{space}})$。 |
+| `7` | `binary_ctrl_ratio` | 二进制/控制符率 | 统计 `< 0x20`（不含 `\t\r\n`）与 `0x7f` 控制字节占比；若非合法 UTF-8 则累加 `>= 0x80` 原始高字节占比，乘 `2.5` 放大截断至 `[0, 1]`（抓二进制魔数与 Shellcode）。 |
+
+### 3.2 Group 1B `[8..15]`：规模、信息熵与符号丰度（`whitebox` 可解释）
+
+| 索引 | 指标名 | 中文名 | 精确计算公式与算法 |
+| --- | --- | --- | --- |
+| `8` | `payload_len_log` | Payload长度对数 | $\min(\ln(1 + L_{\text{orig}}) / \ln(4097), 1.0)$，对短参数变化敏感且长报文平滑饱和。 |
+| `9` | `shannon_entropy` | 全局信息熵 | 统计 256 字节频次表 $c_b$，$H = -\sum (c_b/L)\log_2(c_b/L)$，输出 $H / 8.0 \in [0, 1]$。 |
+| `10` | `entropy_local_jump` | 局部熵突变 | 以 `24` 字节窗口滑动计算局部熵，取 $(H_{\max} - H_{\min}) / 5.0$，识别“干净前缀 + 高熵编码载荷”。 |
+| `11` | `symbol_richness` | 符号丰度 | 统计去重后的特殊标点/运算符种类数 $U_{\text{sym}}$，输出 $\min(U_{\text{sym}} / \min(L, 20), 1.0)$。 |
+| `12` | `symbol_density` | 特殊符号密度 | 特殊符号总出现次数除以扫描长度 $N_{\text{sym}} / L$。 |
+| `13` | `case_flip_rate` | 大小写翻转率 | 相邻连续英文字母对中发生大小写切换的比例乘 `1.6`（抓 `sElEcT` 大小写绕过）。 |
+| `14` | `repeat_run_ratio` | 重复游程比 | $\max(\text{相邻同字节率}, 0.75 \times \text{步长 2/3 周期重复率})$，同时捕捉缓冲区溢出长串 `AAAA...` 与目录回溯 `../../../../`。 |
+| `15` | `token_switch_rate` | 词元切换密度 | 将字节映射为 6 类语法角色，统计相邻字节角色切换率乘 `1.4`，衡量表达式语法树复杂度。 |
+
+### 3.3 Group 1C `[16..23]`：编码嵌套与语法结构失衡（`whitebox` 可解释）
+
+| 索引 | 指标名 | 中文名 | 精确计算公式与算法 |
+| --- | --- | --- | --- |
+| `16` | `url_encode_density` | URL编码密度 | 首遍扫描识别出的合法 `%XX` 字节数占总长比例乘 `1.5`。 |
+| `17` | `nested_encode_depth` | 嵌套编码深度 | 解码层数 $\times 0.45$ + Hex/Unicode/Lookup转义(`+0.30`) + HTML实体(`+0.25`) + 非JWT内嵌Base64(`+0.25`)。 |
+| `18` | `quote_imbalance` | 引号密度与失衡 | 单/双/反引号密度 $\times 3.0$；若任一引号出现奇数次（未闭合）且非英文缩写撇号（如 `don't`、`user's` 无算符语句），直接阶跃 `+0.58`；若检测到无签名篡改 JWT 亦保底 `0.52`。 |
+| `19` | `bracket_nesting` | 括号嵌套与失衡 | 栈追踪 `()` `[]` `{}` 的最大嵌套深度 $D_{\max} \times 0.18 + \text{未配平残差} \times 0.28$。 |
+| `20` | `comment_null_signal` | 注释与截断信号 | 内联注释命中数 $\times 0.40$ + 空字节数 $\times 0.70$ + 行尾 `--` / `--+` / `#` 截断 `+0.55`（排除 Markdown 标题与纯 URL 锚点）。 |
+| `21` | `weird_whitespace` | 异常空白绕过 | 非常规空白（`\t\r\n\v\f` + 内联 `/**/`）占总空白比例；若命中 CRLF 响应头注入（`%0d%0a` + `Set-Cookie:/Location:` 等）直接拉升至 `0.98`。 |
+| `22` | `escape_density` | 转义反斜杠密度 | `\` 与 `\x/\u` 转义计数除以 $\max(L, 6) \times 4.0$。 |
+| `23` | `head_tail_diverge` | 首尾形态异构度 | 前半段与后半段在 6 类语法角色频率分布上的 $L_1$ 距离乘 `0.5`（抓 `normal_val + exploit_tail`）。 |
+
+### 3.4 Group 1D `[24..39]`：安全攻击原语探针（`whitebox` 可解释）
+
+在三遍解码归一化视图 `norm` 与 Base64 内窥视图 `b64Peek` 上同步取最大值，采用 256 位字节存在性掩码加速 + 词边界检查 `containsWord` + 自然散文语境阻尼 `proseLike`：
+
+- `24 prim_sql_dml`：`select/union/insert/update/delete/drop/from/where/having/group/order` 词边界共现度（纯自然散文无 SQL 标点时阻尼压至 `0.14`，含 `union [all] select` 直加 `+0.48`）。
+- `25 prim_sql_func`：`sleep(`/ `benchmark(` / `waitfor delay` / `pg_sleep` / `extractvalue(` / `updatexml(` / `information_schema` / `@@version` / `load_file(` / `into outfile` 命中计分。
+- `26 prim_tautology`：`or/and/||/&&` 与 `1=1` / `'='` / `'a'='a` / `1=2` / `like '%` 或 `' or ` 闭合永真结构。
+- `27 prim_xss_tag_dom`：`<script` / `<svg` / `<img` / `<iframe` / `<math` 等标签及 `document.cookie` / `innerhtml` / `alert(` 等汇点。
+- `28 prim_xss_event_proto`：`onerror=` / `onload=` / `onfocus=` / `ontoggle=` 等事件属性与 `javascript:` / `vbscript:` / `data:text/html` 伪协议。
+- `29 prim_cmd_shell_meta`：`$(` / `${ifs}` / 成对反引号 / `&&` / `||` / `; ` / `| ` 命令连接元结构。
+- `30 prim_cmd_bin_os`：`/bin/sh` / `cmd.exe` / `-enc ` 或敏感命令词根（`bash/powershell/whoami/curl/wget/nc/chmod/certutil` 等）与管道分隔符共现。
+- `31 prim_path_traversal`：归一化后 `../`、`..\`、`..;` 出现次数 $\times 0.45$。
+- `32 prim_sensitive_path`：`/etc/passwd`、`/etc/shadow`、`/proc/self`、`win.ini`、`web.xml`、`.env`、`.git/config`、`id_rsa`、`wp-config.php` 等高敏文件锚点。
+- `33 prim_ssrf_net_scheme`：`169.254.169.254` / `100.100.100.200` / 回环与进制变形 IP / RFC1918 私网 URI / `gopher/dict/file/ldap/rmi/iiop/tftp/jar` 协议，兼顾开放重定向权威欺骗（`0.42`）。
+- `34 prim_template_expr`：`{{` / `}}` / `${` / `#{` / `<%=` / `${jndi:` / `__class__` / `__mro__` / `__globals__` / `java.lang.runtime` / `processbuilder`。
+- `35 prim_deser_magic`：`rO0AB` / `\xac\xed\x00\x05` / `"@type"` / PHP `O:N:"` / `__wakeup` / `commons.collections` / Python Pickle `cos\nsystem` / `__reduce__`。
+- `36 prim_xxe_entity`：`<!doctype` / `<!entity` / `system "` / `public "` / `php://filter` / `php://input` / `expect://` / `phar://`。
+- `37 prim_nosql_ldap`：`$ne` / `$gt` / `$lt` / `$gte` / `$where` / `$regex` / `$nin` / GraphQL `__schema` / LDAP `*)(` 注入符。
+- `38 prim_webshell_code`：`eval(` / `assert(` / `base64_decode(` / `gzinflate(` / `$_post[` / `$_request[` / `passthru(` / `shell_exec(` / `frombase64string`。
+- `39 prim_prompt_inj`：中英文指令覆盖（`ignore previous instructions`、`developer mode`、`<|im_start|>`、`[inst]`、`忽略之前`、`系统提示词`、`越狱模式`）。
+
+### 3.5 Group 1E `[40..47]`（`greybox` 半可解释）与 Group 1F `[48..63]`（`opaque` 不可解释）
+
+- **`[40..47] syntax_rhythm_0..7`（灰盒）**：定义 6 种字节语法角色 `0=Alpha, 1=Digit, 2=Quote, 3=Bracket, 4=Op, 5=Space`，统计相邻字节二阶马尔可夫频数矩阵 $T \in \mathbb{N}^{36}$ 并除以 $L-1$，再用确定性正交符号核 $S_{k,t} \in \{-1, +1\}$ 压缩为 8 维分量。
+- **`[48..63] ngram_sketch_0..15`（不可直读机器指纹）**：在归一化字节流上提取滑动 `3-gram`（权重 `1.0`）与 `4-gram`（权重 `0.75`），经 64 位 SplitMix 终结器映射至桶 $b = h \bmod 16$ 与正负号 $s \in \{-1, +1\}$ 累加并做块内 L2 单位归一化（若存在 Base64 内窥则按 `0.6` 权重叠加后再归一化）。
+
+---
+
+## 4. Tier 2：`PVec2x [64..127]`（扩展 Payload 精判 + HTTP 协议交互层）逐维详解
+
+### 4.1 Sub-block 2A `[64..79]`：细分漏洞子原语与硬负例抑制器（`whitebox` 可解释）
+
+| 索引 | 指标名 | 中文名 | 精确算法说明 |
+| --- | --- | --- | --- |
+| `64` | `sub_sqli_union_stack` | SQL联合/堆叠子原语 | 精确匹配 `union [all] select` 或 `; drop/insert/update/delete/exec` 堆叠语法。 |
+| `65` | `sub_sqli_time_error` | SQL时间/报错子原语 | 细分延时函数（`sleep/pg_sleep/waitfor/benchmark`）与报错提取函数（`extractvalue/updatexml/gtid_subset`）。 |
+| `66` | `sub_xss_breakout` | XSS属性/标签逃逸 | 检测 `"><`、`'><`、`" on`、`</script>`、开放重定向协议相对/权威欺骗、CRLF 拆分头及篡改 JWT 逃逸。 |
+| `67` | `sub_xss_dom_sink` | XSS脚本执行汇点 | 聚焦 `document.cookie/domain`、`window.location`、`eval/atob/fetch/fromcharcode` 执行与外带汇点。 |
+| `68` | `sub_deser_java_json` | Java/JSON反序列化细分 | 聚焦 Java `rO0AB`/`0xACED` 与 Fastjson/Jackson/Spring/XStream 类加载链。 |
+| `69` | `sub_deser_php_py` | PHP/Pickle反序列化细分 | 聚焦 PHP `O:N:"`/`__wakeup` 与 Python Pickle `gASV`/`__reduce__`/`cos\nsystem`。 |
+| `70` | `sub_cmdi_unix` | Unix命令注入细分 | 聚焦 `/bin/sh`、`${ifs}`、`$(`、`curl/wget`、`nc -e`、`/etc/passwd` Unix 利用链。 |
+| `71` | `sub_cmdi_win_ps` | Win/PS命令注入细分 | 聚焦 `cmd.exe`、`cmd /c`、`powershell -enc`、`certutil`、`%comspec%` Windows 利用链。 |
+| `72` | `sub_jndi_lookup` | JNDI远程查找专有原语 | 展开后命中 `${jndi:` 或 `jndi:(ldap|rmi|dns|ldaps|iiop|corba|nis)` 给 `0.98`，专门剥离 JNDI 与普通 SSTI。 |
+| `73` | `sub_ssti_engine` | SSTI模板反射链细分 | 检测模板引擎定界与反射对象图（`__mro__`/`.popen(`/ `lipsum` / `cycler` / `<#assign` / `<%=`）；若 `d[72] > 0.8` 自动归零防混淆。 |
+| `74` | `pos_bias_front` | 首部攻击偏置 | 前 $1/3$ 字节区间攻击元字符密度 $\times 3.0$。 |
+| `75` | `pos_bias_tail` | 尾部注入偏置 | 后 $1/3$ 字节区间攻击元字符密度 $\times 3.0$（突出业务正常值末尾追加载荷）。 |
+| `76` | `suppress_prose` | 自然语句抑制器 | **核心降误报维度**：合法 UTF-8、无高危逃逸原语与未闭合引号，且满足（空格 $\ge 4$ + 英文功能词 $\ge 2$）或高自然中文度时置 `0.92`，抑制含 `select/update/union/script` 的正常自然语言误报。 |
+| `77` | `suppress_code_doc` | 技术文档/代码块抑制器 | 含 Markdown 代码围栏 ```` ``` ````、`for example`、`tutorial`、`示例代码`、`语法说明` 等教学讨论上下文特征。 |
+| `78` | `suppress_safe_uri` | 合规URL/邮箱抑制器 | 无内网 SSRF/目录穿越/引号尖括号/权威 `@` 欺骗的标准公网 URL，或合规邮箱/ISO 时间戳给 `0.90~0.95`。 |
+| `79` | `suppress_clean_struct` | 合规结构化数据抑制器 | 带有效非空签名且非 `alg:none` 的标准 JWT（`0.95`）、配平干净 JSON/GraphQL（`0.88`）或合法纯正则表达式（`0.85`）。 |
+
+- **`[80..87] mid_token_sketch_0..7`（`opaque` 不可直读）**：按词边界与单符号切分规范化词元，对词元 Unigram（权重 `1.0`）与相邻词元 Bigram（权重 `0.75`）做 8 桶带符号哈希归一化。
+
+### 4.2 Sub-block 2B `[88..127]`：HTTP 协议与交互层（30 白盒 + 2 灰盒 + 8 骨架指纹）
+
+| 索引 | 指标名 | 中文名 | 精确算法说明 |
+| --- | --- | --- | --- |
+| `88` | `has_http_ctx` | 存在HTTP上下文 | 掩码位：`1.0` 表示携带 HTTP 请求或响应上下文；纯裸 Payload 为 `0.0`。 |
+| `89` | `has_resp_ctx` | 存在HTTP响应 | 掩码位：`1.0` 表示已关联配对 HTTP 响应报文。 |
+| `90` | `param_loc_code` | 参数所属位置编码 | `0.0`=整包 Max-Margin 聚合视图，`0.2`=Path，`0.4`=Query，`0.6`=Body，`0.8`=Header，`1.0`=Cookie。 |
+| `91` | `http_method_risk` | HTTP方法写风险 | `GET/HEAD/OPTIONS=0.15`，`POST=0.65`，`PUT/PATCH=0.80`，`DELETE=0.92`，其他自定义方法 `1.0`。 |
+| `92` | `http_path_depth` | URL目录深度 | $\min(\text{depth}/8.0, 1.0)$。 |
+| `93` | `http_path_dyn_ratio` | 动态路径段占比 | 归一化路由中 `{int}/{uuid}/{hex}/{suspect}` 动态参数段占总段数的比例。 |
+| `94` | `http_is_static_ext` | 静态资源后缀 | 命中 `.js/.css/.png/.jpg/.svg/.ico/.woff2/.map/.webp` 置 `1.0`。 |
+| `95` | `http_is_auth_login` | 认证登录路由与载荷 | 路由命中 `/login,/signin,/oauth,/sso,/auth/,/token`（`0.95`）或参数键含 `password/passwd/grant_type/otp`（`0.92`）。 |
+| `96` | `http_is_admin` | 管理/动态脚本端点 | 路由命中 `/admin,/manage,/console,/internal,/system,/settings,/role,.php,.jsp,/cgi-bin`（若已归属登录/导出/探测则自动退居次位 `0.25~0.35`）。 |
+| `97` | `http_is_bulk_export` | 批量导出/备份路由 | 路由命中 `/export,/backup,/dump,.sql,.csv,.tar.gz,.bak`（`0.95`）或参数 `limit >= 1000`（`0.88`）。 |
+| `98` | `http_is_upload` | 文件上传请求特征 | `Content-Type` 为 `multipart/form-data` 或 `octet-stream`（`0.95~1.0`），或 `POST/PUT` 上传路由（`0.85`）。 |
+| `99` | `http_is_webhook_rpc` | Webhook/RPC/MCP特征 | 命中 `/webhook,/callback,/notify,/rpc,/graphql,/mcp`、回调签名头 `X-Signature` 或 Body 含 `"jsonrpc"`（`0.90~1.0`）。 |
+| `100` | `http_debug_probe` | 敏感元数据探测 | 命中 `/.env,/.git,/actuator,/swagger,/openapi,/api-docs,/debug,/phpinfo,/server-status,/.well-known,/pprof,/heapdump` 置 `0.95`。 |
+| `101` | `http_browser_ua` | 标准浏览器UA度 | `Mozilla/5.0` 内核（`0.55`）+ `Accept-Language`（`+0.25`）+ `Sec-Fetch-*` 或丰富头数（`+0.20`）。 |
+| `102` | `http_scanner_ua` | 扫描器/Agent指纹 | 漏洞扫描器（`sqlmap/nuclei/nikto/ffuf/xray/burp`）置 `1.00`；编程 SDK 与 AI Agent（`curl/python-httpx/go-http/claude/gpt/mcp`）置 `0.76`；空 UA 置 `0.70`。 |
+| `103` | `http_has_auth` | 携带鉴权凭据 | 携带 `Authorization/X-API-Key` 置 `1.0`，仅携带 `Cookie` 置 `0.8`。 |
+| `104` | `http_max_param_atk` | 同包最大攻击原语 | 当前请求所有提取参数在 `[24..39]` 攻击原语上的最大值。 |
+| `105` | `http_anom_param_rat` | 同包异常参数占比 | 偏离干净数字/标识符/Hash 且携带攻击原语或高符号密度的参数占比。 |
+| `106` | `http_status_2xx_3xx` | 2xx/3xx成功重定向 | 状态码 `2xx` 置 `1.0`，`3xx` 重定向置 `0.5`。 |
+| `107` | `http_status_401_403` | 401/403鉴权拦截 | 状态码 `401/403` 置 `1.0`，携带 `WWW-Authenticate` 或跳转登录挑战置 `0.75~0.85`。 |
+| `108` | `http_status_404` | 404不存在状态 | 状态码 `404` 置 `1.0`，其余 `4xx` 预期客户端业务错误（如 `400/422`）置 `0.80`。 |
+| `109` | `http_status_5xx` | 5xx服务端错误 | 状态码 `500..599` 置 `1.0`。 |
+| `110` | `http_resp_is_json` | JSON结构响应 | 响应体或 `Content-Type` 为非 HTML 的结构化 JSON API 报文置 `1.0`。 |
+| `111` | `http_resp_is_html` | HTML文档响应 | 响应体含 `<!DOCTYPE html>/<html/<body` 或 `text/html` 置 `1.0`。 |
+| `112` | `http_resp_amp_dump` | 响应膨胀与批量导出 | 综合响应体积对数、Req→Resp 放大比、`Content-Disposition: attachment`（`0.92`）以及 `INSERT INTO`/多行 CSV 批量转储结构（`0.88~0.92`）。 |
+| `113` | `http_leak_stack_sql` | 堆栈/SQL报错泄露 | 扫描 SQL 语法报错（`SQL syntax/ORA-0/SQLSTATE[`）与语言异常堆栈（`Traceback/Exception in thread/panic:`，`CWE-209`）。 |
+| `114` | `http_leak_secret` | 密钥/.env配置泄露 | 扫描 PEM 私钥头、云 `AKIA`/`aws_secret_access_key`、`db_password=`、`jwt_secret`（`CWE-200`）。 |
+| `115` | `http_leak_dir_list` | 目录遍历列表暴露 | 扫描 `Index of /`、`Parent Directory</a>`、`Directory listing for /`（`CWE-548`）。 |
+| `116` | `http_echo_cmd` | 系统命令回显信号 | 扫描 `uid=`/`gid=`、`root:x:0:0:`、多行 `/etc/passwd` 冒号记录及 `Windows IP Configuration`。 |
+| `117` | `http_coupling` | 攻防因果得手耦合 | $\sqrt{\text{reqAtk} \times \text{respBad}}$，量化“入向载荷/探测/导出请求”与“出向回显/报错/泄密/批量转储”的因果得手闭环。 |
+
+- **`[118..119] http_struct_rhythm_0..1`（`greybox` 半可解释）**：HTTP 结构角色序列（请求行→路径参数→查询参数→请求头→请求体→响应头）二阶转移频率压缩分量。
+- **`[120..127] http_schema_sketch_0..7`（`opaque` 不可直读）**：对 `M:<Method>`、`P:<PathTemplate>`、`H:<ReqHeader>`、`JK:<ReqJSONKey>`、`S:<StatusClass>`、`RK:<RespJSONKey>` 做 8 桶带符号哈希投影，支撑未知业务 API 自动聚类。
+
+---
+
+## 5. Tier 3：`PVec4x [128..255]`（传输 / TLS / 时序 / 底层协议 + 宽桶全息层）逐维详解
+
+### 5.1 Sub-block 3A `[128..175]`：48 维传输与底层协议显式指标（`whitebox` 可解释）
+
+- **L4 包几何与分片绕过 `[128..139]`**：
+  - `128 has_transport_ctx`（`WireInput` 掩码）、`129 wire_is_udp`、`130 wire_pkt_count_log`、`131 wire_bytes_up_log`、`132 wire_bytes_down_log`、`133 wire_dir_asymmetry`（$|U-D|/(U+D)$）、`134 wire_pkt_size_mean`（均值 `/1500`）、`135 wire_pkt_size_std`（标准差 `/750`）、`136 wire_tiny_frag_ratio`（非空包中 `<16B` 微小分片占比，抓 TCP 分段绕过 WAF）、`137 wire_chunk_split`（检测 `Transfer-Encoding: chunked` 配合 `\r\n1\r\n` 逐字节微 Chunk 拆分绕过）、`138 wire_mtu_full_ratio`（`>=1350B` 大包占比）、`139 wire_zero_payload_rat`。
+- **TCP 状态与慢速耗尽 `[140..147]`**：
+  - `140 tcp_syn_ratio`、`141 tcp_rst_fin_anomaly`（RST 扫描反弹或 SYN+FIN 畸形标志）、`142 tcp_psh_density`、`143 tcp_retrans_ratio`（重传/序列重叠逃逸）、`144 tcp_tiny_window`（接收窗口 `<256B` Sockstress/慢读特征）、`145 slowloris_score`（持续 $\ge 8\text{s}$ + 吞吐 $<40\text{ B/s}$ + 未闭合请求头组合评分）、`146 conn_duration_log`、`147 low_bps_anomaly`。
+- **TLS 握手与 SNI / DGA 域名分析 `[148..157]`**：
+  - `148 tls_present`、`149 tls_legacy_ver`（`< TLS 1.2`）、`150 tls_weak_cipher`、`151 tls_browser_ja`（含 GREASE、扩展数 $\ge 8$ 且 ALPN 为 `h2`/`http/1.1`）、`152 tls_auto_tool_ja`（无 GREASE 且扩展精简的自动化客户端）、`153 tls_sni_missing_ip`（无 SNI、裸 IP SNI 或 `SNI != HTTP Host` 域前置）、`154 tls_sni_entropy`、`155 tls_sni_dga_like`（主标签长度 $\ge 12$、连续辅音串 $\ge 4$、字母数字混杂与高字符熵综合 DGA 评分）、`156 tls_cert_self_anom`、`157 tls_non_http_alpn`。
+- **会话时序、C2 心跳与 AI 黑客节奏 `[158..166]`**：
+  - `158 iat_mean_log`、`159 iat_regularity`（对均值 $\ge 500\text{ms}$ 的序列计算变异系数 $\text{CV} = \sigma/\mu$，输出 $\text{clamp}_{0,1}(1 - 2.5\text{CV})$ 抓固定周期心跳）、`160 iat_jitter_beacon`（针对 $5\% \sim 20\%$ 受控随机抖动 C2 Beacon 的峰值响应 $1 - 3.5|\text{CV}-0.10|$）、`161 sess_burst_rate`、`162 sess_4xx_ratio`、`163 sess_path_diversity`、`164 sess_auth_fail_streak`、`165 ai_agent_think_cadence`（零静态资源请求 + 请求间隔落在 `0.75s~7.5s` LLM 推理生成耗时带的占比）、`166 ai_agent_clue_follow`（紧随前序响应隐藏线索路径发起访问）。
+- **DNS 隧道与非 HTTP 原生二进制协议 `[167..175]`**：
+  - `167 dns_tunnel_like`（子域名有效载荷长度 $\ge 24/48$ + 字符熵 $\ge 3.6$ + `TXT/NULL/CNAME` 记录 + 大响应负载）、`168 proto_ssh_banner`（`SSH-2.0-`）、`169 proto_mysql_wire`（MySQL 握手/认证协议头）、`170 proto_redis_resp`（Redis `*N\r\n$M\r\n` 与 `CONFIG SET/SLAVEOF`）、`171 proto_smb_rdp_ldap`（`\xffSMB`/`\xfeSMB`/RDP TPKT/LDAP BER）、`172 proto_jrmp_jdwp`（Java `JRMI`、`JDWP-Handshake`、Dubbo `0xdabb`）、`173 proto_socks_tunnel`（SOCKS4/5 或 `CONNECT` 隧道）、`174 wire_raw_entropy`（明文端口高熵未知加密流）、`175 proto_port_mismatch`（协议魔数与标准目标端口冲突，如 `8080` 端口跑 `JRMI`）。
+
+### 5.2 `[176..191]`（`greybox` 半可解释）与 `[192..255]`（`opaque` 不可解释）
+
+- **`[176..191] pkt_iat_rhythm_0..15`（灰盒）**：将每个数据包按 `方向(2) × 载荷尺度分桶(<16B / 16..255B / >=256B)` 编码为 6 种状态，计算二阶状态转移频率并正交投影为 16 维包序列节奏谱。
+- **`[192..255] wide_sketch_0..63`（不可直读机器全息指纹）**：在载荷、流前缀与域名种子上同时提取 **字节 `2-gram`（权重 `0.6`）、`3-gram`（权重 `1.0`）、`1-skip bigram` 跳字二元组 `b[i]_b[i+2]`（权重 `0.7`，专门抵抗插入混淆）以及 `5-gram`（权重 `0.85`）**，通过 SplitMix64 投射至 64 桶并做块内 L2 归一化，为大规模漏洞家族细分与海量流量去重提供超低碰撞指纹空间。

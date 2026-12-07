@@ -1,0 +1,64 @@
+# `secvec` 真实数据集与实战处理教程（`examples/`）
+
+本目录收录了从 [`yaklang/hack-skills`](https://github.com/yaklang/hack-skills) 与 [`swisskyrepo/PayloadsAllTheThings`](https://github.com/swisskyrepo/PayloadsAllTheThings) 抽取并结构化标注的真实攻击载荷、高迷惑业务难负例（Hard Negatives）以及全栈 HTTP/传输层流量数据集，配套 3 个**零外部依赖、单协程串行执行**的完整可运行教程程序。
+
+---
+
+## 1. 数据集说明（`examples/datasets/`）
+
+### 1.1 [`datasets/payloads_hackskills_patt.jsonl`](./datasets/payloads_hackskills_patt.jsonl)
+包含 **110+ 条**带溯源出处的真实攻防样本，严格按 `train` 与 `holdout` 隔离切分：
+- **15 类真实攻击载荷**：覆盖 `hack-skills` 与 `PayloadsAllTheThings` 中的典型原语及 WAF 绕过变种，包括 MySQL 版本内联注释 `/*!50000UNION*/`、PostgreSQL `pg_sleep`、XSS 多上下文逃逸、Unix `${IFS}` / PowerShell `-enc` 命令注入、双重 URL 编码目录穿越、`gopher://` / IPv6 映射云元数据 SSRF、Jinja2/FreeMarker/SpEL 模板反射链、Log4Shell `${${lower:j}ndi:...}` 嵌套混淆、Java `rO0AB`/Fastjson `@type`/PHP/Pickle 反序列化、XXE OOB/`php://filter`、MongoDB `$ne`/`$where`/LDAP 注入、PHP/JSP 一句话 WebShell、CRLF 响应拆分、开放重定向权威欺骗、JWT `alg:none` 篡改以及中英文 LLM Prompt Injection。
+- **高迷惑业务难负例（`is_hard_negative: true`）**：专门收录包含 `select ... from`、`union`、`update`、`script`、`admin` 等敏感词的中英文客服工单、技术博客语句、GraphQL 查询、带有效签名的标准 JWT 与复杂业务 URL，用于检验 `PVec2x (128d)` 抑制器的零误报能力。
+
+### 1.2 [`datasets/http_flows.jsonl`](./datasets/http_flows.jsonl)
+包含 **15 个端到端真实网络攻防场景**，覆盖：
+1. 正常浏览器商品页访问（含 TLS GREASE / `h2` 现代浏览器指纹）
+2. **上下文消误报典型案例**：正常工单 JSON 评论中出现 `select ... from ... update ... script`，验证 `128d` 上下文抑制器不误报
+3. 企业微服务 `MCP / JSON-RPC` 认证调用
+4. `nuclei` 漏洞扫描器高频探测 `/.env`（伴随高 4xx 会话统计）
+5. 自动化脚本登录口令爆破（`401 Unauthorized`）
+6. `sqlmap` 发起 `UNION SELECT` 注入被 WAF `403` 拦截（`TfcExploitBlocked`）
+7. 报错 SQL 注入打穿后端并触发 `500` 数据库异常堆栈泄露（`TfcExploitSucceeded`）
+8. OS 命令注入成功执行并在响应体回显 `uid=0(root)` 与 `/etc/passwd`（`RespCmdEcho` + `TfcExploitSucceeded`）
+9. 调试接口未授权访问泄露 `AWS_SECRET_ACCESS_KEY` 与 RSA 私钥（`RespSecretConfigLeak`）
+10. 后台全量客户 CSV 批量脱库下载（`ReqBulkExport` + `RespAbnormalDump`）
+11. **AI 黑客 Agent 会话**：无静态资源请求、每次响应后停顿 `1.9s ~ 3.1s` 进行大模型推理并精准追击 `/.well-known/edge-diag/openapi.json`（`TfcAIAgentProbe` + `WireAIAgentSession`）
+12. TCP `<16B` 微小分片 + HTTP `1-byte` Chunked 拆分绕过 WAF（`WireFragmentBypass`）
+13. 5 秒受控抖动周期 C2 心跳 + DGA 随机域名 + 自签名证书（`WireC2Beacon`）
+14. UDP 53 超长高熵子域名 DNS `TXT` 隐蔽外带隧道（`WireDNSTunnel`）
+15. Redis `6379` 端口未授权 RESP 协议写定时任务原始 TCP 字节流（`WireRawProtoExploit`）
+
+---
+
+## 2. 三步实战教程与运行方式
+
+在仓库根目录直接通过 `go run` 运行：
+
+### 教程 01：三层套娃向量拆解与可解释性检视
+```bash
+go run ./examples/01_explain_tiers
+```
+**核心讲解点**：
+- 展示 `PVec(64) ⊂ PVec2x(128) ⊂ PVec4x(256)` 中白盒直读（`whitebox`）、灰盒频谱（`greybox`）与机器指纹（`opaque`）的精确比例（详见 [`docs/DIMENSIONS.md`](../docs/DIMENSIONS.md)）。
+- 现场验证 `p4x.To2x() == p2x`、`p2x.ToPVec() == pvec` 比特级前缀恒等，以及零填充正交升级 `Upgrade4x()` 对未采集协议掩码位自动置 `0`。
+- 对嵌套混淆 Log4Shell + HTTP `500` + TCP 微小分片样本调用 `p4x.ExplainWhiteBox(12)`，同时跨 L7、HTTP、L4 三层打印高激活白盒指标；并对比含敏感词的英文正常句子如何激活 `[T2]suppress_prose=0.92`。
+
+### 教程 02：模型从零训练、Holdout 评测、动态升降级与免重训增量学习
+```bash
+go run ./examples/02_train_and_eval
+```
+**核心讲解点**：
+1. **特征嵌入与样本构造**：调用 `secvec.NewPayloadSample2x(label, payload, isHardNeg)` 将 JSONL 训练集与 Holdout 集转为 `128d` 样本。
+2. **套娃双头 + 难负例 Focal 训练**：通过 `secvec.Train(trainSamples, cfg)` 在百毫秒内完成类内多原型球面 K-Means++、层内独立 Fisher 权重、Hard-Negative Focal MLP 与温度校准训练，并用 `secvec.Evaluate` 输出 Holdout 准确率、攻击 Macro-F1 与难负例误报率。
+3. **动态升降级互操作**：调用 `model.Downgrade(64)` 裁剪出极速 64 维边缘初筛模型，调用 `model.Upgrade(256)` 零填充扩展至 256 维全栈空间。
+4. **免重训增量吸收新型漏洞与模型持久化**：调用 `LearnIncrementalSlice` 吸收一条自定义新型利用载荷，经 `MarshalBinary()` / `DecodeModel()` 二进制 `.svmodel v2` 序列化重载后立即识别其同族变种。
+
+### 教程 03：HTTP 报文解剖、串行级联漏斗与传输层全栈流水线
+```bash
+go run ./examples/03_http_and_wire_pipeline
+```
+**核心讲解点**：
+1. **单遍零依赖 HTTP 解剖（`DissectHTTP`）**：自动拆解 Path 动态段、Query、Header、Cookie 与 JSON/Form 叶子参数，同时构造“单参数 + 所属 HTTP 上下文 `PVec2x`”与“整包 Max-Margin 聚合 `PVec2x`”。
+2. **多分辨率串行级联（`CascadeFunnel`）**：`FastScalarGate` 秒放干净数字/UUID → `64d` 初筛 → 命中疑似敏感词时自动级联至 `128d` 结合 `suppress_prose` 与浏览器/200 上下文消除误报 → 存在 `WireInput` 时输出 `256d WireClass` 传输层定性。
+3. **无监督流量聚类打标（`ClusterAndTag2x`）**：无需任何标签，直接将多条 `128d` 流量向量按业务与攻击形态自动聚簇并生成可读 `AutoTag`。

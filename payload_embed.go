@@ -44,34 +44,68 @@ func clamp01(x float64) float32 {
 	return float32(x)
 }
 
-// EmbedPayloadString computes the 64-dimensional PayloadVec for a string input.
-func EmbedPayloadString(s string) Vec64 {
+// EmbedPayloadString computes the 64-dimensional PVec for a string input.
+func EmbedPayloadString(s string) PVec {
 	return EmbedPayload([]byte(s))
 }
 
-// EmbedPayload computes the 64-dimensional explainable PayloadVec for raw bytes
-// in O(min(len(raw), 1024)) time with zero external dependencies.
-//
-// Layout:
-//   - v[0..39] : 40 white-box metrics in [0, 1]
-//   - v[40..47]: 8 syntax transition rhythm projections in [-1, 1]
-//   - v[48..63]: 16 signed 3/4-gram JL sketch dimensions (unit norm)
-func EmbedPayload(raw []byte) Vec64 {
-	var v Vec64
-	origLen := len(raw)
-	if origLen == 0 {
+// EmbedPayload2xString computes the 128-dimensional PVec2x for a bare payload string
+// ([0..63] == EmbedPayloadString(s), [64..87] = extended payload features, [88..127] = 0).
+func EmbedPayload2xString(s string) PVec2x {
+	return EmbedPayload2x([]byte(s))
+}
+
+// EmbedPayload4x computes the 256-dimensional PVec4x for a bare payload
+// ([0..127] == EmbedPayload2x(raw), [128..191] = 0 transport mask, [192..255] = 64d wide multi-scale sketch).
+func EmbedPayload4x(raw []byte) PVec4x {
+	p2 := EmbedPayload2x(raw)
+	return Upgrade2xWithWire(p2, nil, raw)
+}
+
+// EmbedPayload4xString computes the 256-dimensional PVec4x for a bare payload string.
+func EmbedPayload4xString(s string) PVec4x {
+	return EmbedPayload4x([]byte(s))
+}
+
+// EmbedPayload computes the 64-dimensional explainable PVec for raw bytes
+// in O(min(len(raw), 1024)) time with zero heap allocations.
+func EmbedPayload(raw []byte) PVec {
+	var v PVec
+	if len(raw) == 0 {
 		return v
 	}
-
 	var scratch [maxScanWindow]byte
 	src := buildBoundedInput(raw, &scratch)
-	n := len(src)
-
 	var cv canonicalView
 	canonicalize(src, &cv)
+	computePayloadCore(raw, src, &cv, &v)
+	return v
+}
+
+// EmbedPayload2x computes the 128-dimensional PVec2x for a standalone payload
+// (no HTTP context: d[88] has_http_ctx == 0). Prefix [0..63] is bit-identical to EmbedPayload(raw).
+func EmbedPayload2x(raw []byte) PVec2x {
+	var v2 PVec2x
+	if len(raw) == 0 {
+		return v2
+	}
+	var scratch [maxScanWindow]byte
+	src := buildBoundedInput(raw, &scratch)
+	var cv canonicalView
+	canonicalize(src, &cv)
+
+	var core PVec
+	computePayloadCore(raw, src, &cv, &core)
+	copy(v2[:DimPVec], core[:])
+	computeExtendedPayload24(src, &cv, &core, v2[DimPVec:Dim2xHasHTTPCtx])
+	return v2
+}
+
+func computePayloadCore(raw, src []byte, cv *canonicalView, v *PVec) {
+	origLen := len(raw)
+	n := len(src)
 	norm := cv.normBuf[:cv.normLen]
 
-	// --- Single-pass character, entropy, run, and transition statistics ---
 	var freq [256]uint16
 	var symSeen [256]bool
 	var headRoles [6]int
@@ -86,9 +120,8 @@ func EmbedPayload(raw []byte) Vec64 {
 	repeatAdj, periodicAdj := 0, 0
 	tokenSwitches := 0
 	prevRole := -1
-	prevCase := 0 // 1=lower, 2=upper
+	prevCase := 0
 
-	// Bracket nesting & balance
 	roundDepth, sqDepth, curlyDepth, angleDepth := 0, 0, 0, 0
 	maxNest := 0
 	bracketImbalance := 0
@@ -240,7 +273,7 @@ func EmbedPayload(raw []byte) Vec64 {
 	fn := float64(n)
 	validUTF8 := utf8.Valid(src)
 
-	// --- Group A [0..7]: Morphology & Data Type Purity ---
+	// --- Group 1A [0..7]: Morphology & Data Type Purity ---
 	v[DimNumericPurity] = computeNumericPurity(src, digits, symbols, alphas)
 	v[DimAlphaIdentPurity] = computeAlphaIdentPurity(src, alphas, digits, symbols, spaces)
 	v[DimHashLike] = computeHashUUIDLike(src, hexChars, digits, alphas)
@@ -254,7 +287,7 @@ func EmbedPayload(raw []byte) Vec64 {
 	}
 	v[DimBinaryCtrlRatio] = clamp01(rawBin * 2.5)
 
-	// --- Group B [8..15]: Scale, Entropy & Symbol Richness ---
+	// --- Group 1B [8..15]: Scale, Entropy & Symbol Richness ---
 	v[DimPayloadLenLog] = clamp01(math.Log1p(float64(origLen)) / math.Log1p(4096.0))
 	globalH := shannonEntropy(&freq, n)
 	v[DimShannonEntropy] = clamp01(globalH / 8.0)
@@ -274,7 +307,7 @@ func EmbedPayload(raw []byte) Vec64 {
 		v[DimTokenSwitchRate] = clamp01(float64(tokenSwitches) / float64(n-1) * 1.4)
 	}
 
-	// --- Group C [16..23]: Encoding Nesting & Structural Imbalance ---
+	// --- Group 1C [16..23]: Encoding Nesting & Structural Imbalance ---
 	v[DimURLEncodeDensity] = clamp01(float64(cv.urlEncBytes) / fn * 1.5)
 	nestScore := float64(cv.nestedLayers) * 0.45
 	if cv.hexUniEsc > 0 {
@@ -291,7 +324,10 @@ func EmbedPayload(raw []byte) Vec64 {
 	totalQuotes := quotesSingle + quotesDouble + quotesTick
 	quoteScore := float64(totalQuotes) / math.Max(fn, 8.0) * 3.0
 	if quotesSingle%2 == 1 || quotesDouble%2 == 1 || quotesTick%2 == 1 {
-		quoteScore += 0.58 // Strong step-up on unclosed odd quote (e.g. 10086')
+		// Distinguish English contractions ("don't", "it's", "user's") from SQL/shell unclosed quotes!
+		if !isLikelyApostropheProse(src, quotesSingle, quotesDouble, quotesTick, spaces, symbols) {
+			quoteScore += 0.58
+		}
 	}
 	v[DimQuoteImbalance] = clamp01(quoteScore)
 
@@ -301,7 +337,10 @@ func EmbedPayload(raw []byte) Vec64 {
 	commScore := float64(cv.commentHits)*0.40 + float64(cv.nullBytes)*0.70
 	if bytes.Contains(norm, []byte("-- ")) || bytes.Contains(norm, []byte("--+")) ||
 		bytes.HasSuffix(norm, []byte("--")) || bytes.HasSuffix(norm, []byte("#")) {
-		commScore += 0.55
+		// Avoid flagging Markdown headings ("### ") or URL fragments ("https://a.b/c#section") as SQL comment truncation
+		if !bytes.HasPrefix(bytes.TrimSpace(norm), []byte("#")) && v[DimURIPathLike] < 0.85 {
+			commScore += 0.55
+		}
 	}
 	v[DimCommentNullSignal] = clamp01(commScore)
 
@@ -320,17 +359,16 @@ func EmbedPayload(raw []byte) Vec64 {
 		v[DimHeadTailDiverge] = clamp01(l1 * 0.5)
 	}
 
-	// --- Group D [24..39]: Canonicalized Security Primitive Probes ---
-	scoreSecurityPrimitives(norm, cv.b64Buf[:cv.b64Len], src, &v)
+	// --- Group 1D [24..39]: Canonicalized Security Primitive Probes ---
+	proseLike := isNaturalProseContext(norm, validUTF8, highBytes, spaces, symbols)
+	scoreSecurityPrimitives(norm, cv.b64Buf[:cv.b64Len], raw, proseLike, v)
 
-	// --- Group E [40..47]: 8-dim Compressed Syntax Transition Rhythm ---
+	// --- Group 1E [40..47]: 8-dim Compressed Syntax Transition Rhythm ---
 	if n > 1 {
 		invT := 1.0 / float64(n-1)
-		// Deterministic orthogonal projection from 36 Markov pairs to 8 rhythm bands
 		for k := 0; k < TransitionDimCount; k++ {
 			var acc float64
 			for t := 0; t < 36; t++ {
-				// Walsh-like deterministic +-1 sign from SplitMix bit hash
 				h := uint64(k*41 + t*131 + 17)
 				h = (h ^ (h >> 16)) * 0x45d9f3b
 				sign := 1.0
@@ -343,7 +381,7 @@ func EmbedPayload(raw []byte) Vec64 {
 		}
 	}
 
-	// --- Group F [48..63]: 16-dim Signed Byte 3/4-gram JL Sketch ---
+	// --- Group 1F [48..63]: 16-dim Signed Byte 3/4-gram JL Sketch ---
 	fillNgramSketch(norm, v[SketchDimStart:SketchDimStart+SketchDimCount])
 	if cv.b64Len >= 6 {
 		var b64Sketch [SketchDimCount]float32
@@ -361,8 +399,314 @@ func EmbedPayload(raw []byte) Vec64 {
 			}
 		}
 	}
+}
 
-	return v
+// isLikelyApostropheProse avoids penalizing English contractions like "don't", "can't", "user's"
+// when there are no SQL/shell operators (=, ;, --, |, *, ()).
+func isLikelyApostropheProse(src []byte, qSingle, qDouble, qTick, spaces, symbols int) bool {
+	if qSingle != 1 || qDouble != 0 || qTick != 0 || spaces < 2 {
+		return false
+	}
+	idx := bytes.IndexByte(src, '\'')
+	if idx <= 0 || idx+1 >= len(src) {
+		return false
+	}
+	prev, next := toLowerASCII(src[idx-1]), toLowerASCII(src[idx+1])
+	if !(prev >= 'a' && prev <= 'z' && (next == 's' || next == 't' || next == 'm' || next == 'r' || next == 'v' || next == 'l' || next == 'd')) {
+		return false
+	}
+	return !bytes.ContainsAny(src, "=;|`$<>")
+}
+
+// isNaturalProseContext detects multi-word English/CJK sentences lacking injection delimiters.
+func isNaturalProseContext(norm []byte, validUTF8 bool, highBytes, spaces, symbols int) bool {
+	if !validUTF8 || len(norm) < 15 {
+		return false
+	}
+	if bytes.ContainsAny(norm, "'\"`;|$<>\\{}") || bytes.Contains(norm, []byte("--")) {
+		return false
+	}
+	if highBytes >= 9 && float64(symbols)/float64(len(norm)) < 0.12 {
+		return true
+	}
+	if spaces >= 3 && float64(symbols)/float64(len(norm)) < 0.08 {
+		proseWords := countWords(norm, "the", "how", "to", "in", "of", "for", "please", "can", "with", "this", "that", "what", "when", "why", "about", "should", "using", "table", "database", "records", "tutorial", "guide")
+		if proseWords >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
+// computeExtendedPayload24 populates Tier 2 Sub-block 2A [64..87] (dst has len 24):
+//   - dst[0..15]  -> [64..79] 16d White-box fine-grained sub-primitives, position bias & hard-negative suppressors
+//   - dst[16..23] -> [80..87] 8d Opaque Mid-Resolution Canonical Word/Token Sketch
+func computeExtendedPayload24(src []byte, cv *canonicalView, core *PVec, dst []float32) {
+	norm := cv.normBuf[:cv.normLen]
+	b64 := cv.b64Buf[:cv.b64Len]
+
+	evalSub := func(b []byte) {
+		if len(b) == 0 {
+			return
+		}
+		// 64: SQL UNION / Stacked Query
+		uScore := 0.0
+		if bytes.Contains(b, []byte("union select")) || bytes.Contains(b, []byte("union all select")) {
+			uScore = 0.95
+		} else if containsWord(b, "union") && containsWord(b, "select") {
+			uScore = 0.85
+		}
+		if bytes.Contains(b, []byte("; drop ")) || bytes.Contains(b, []byte(";drop ")) ||
+			bytes.Contains(b, []byte("; insert ")) || bytes.Contains(b, []byte("; update ")) ||
+			bytes.Contains(b, []byte("; delete ")) || bytes.Contains(b, []byte("; exec")) {
+			uScore = math.Max(uScore, 0.92)
+		}
+		if s := clamp01(uScore); s > dst[0] {
+			dst[0] = s
+		}
+
+		// 65: SQL Time-Blind / Error-Based
+		te := countSubstrings(b, "sleep(", "pg_sleep(", "waitfor delay", "benchmark(",
+			"extractvalue(", "updatexml(", "gtid_subset(", "dbms_pipe.receive_message", "floor(rand(0)*2)")
+		if s := clamp01(float64(te) * 0.65); s > dst[1] {
+			dst[1] = s
+		}
+
+		// 66: XSS / Header / Redirect / Auth-Token Tamper Context Breakout
+		xb := countSubstrings(b, "\"><", "'><", "\" on", "' on", "</script>", "</textarea>", "</title>", "-->", "javascript:")
+		if isOpenRedirectPattern(src, b) {
+			xb += 2
+		}
+		if hasCRLFHeaderInjection(src, b) {
+			xb += 2
+		}
+		if isAuthTokenTamper(src, b) {
+			xb += 2
+		}
+		if s := clamp01(float64(xb) * 0.55); s > dst[2] {
+			dst[2] = s
+		}
+
+		// 67: XSS DOM / JS Execution Sink
+		xs := countSubstrings(b, "document.cookie", "document.domain", "window.location", "eval(", "settimeout(", "setinterval(", "function(", "atob(", "fetch(", "fromcharcode")
+		if s := clamp01(float64(xs) * 0.55); s > dst[3] {
+			dst[3] = s
+		}
+
+		// 68: Java / Fastjson / Jackson Deserialization
+		dj := countSubstrings(b, "ro0ab", "\xac\xed\x00\x05", "\"@type\"", "com.sun.rowset", "java.net.inet",
+			"org.apache.commons.collections", "org.springframework", "templatesimpl", "java.beans.eventhandler")
+		if s := clamp01(float64(dj) * 0.68); s > dst[4] {
+			dst[4] = s
+		}
+
+		// 69: PHP Object / Python Pickle Deserialization
+		dp := countSubstrings(b, "o:4:\"", "o:6:\"", "o:7:\"", "o:8:\"", "o:1", "__wakeup", "__destruct",
+			"cos\nsystem", "cposix\nsystem", "__reduce__", "pickle", "gASV")
+		if s := clamp01(float64(dp) * 0.68); s > dst[5] {
+			dst[5] = s
+		}
+
+		// 70: Unix Command Injection
+		cu := countSubstrings(b, "/bin/sh", "/bin/bash", "${ifs}", "$(", "curl ", "wget ", "nc -e", "chmod +x", "/etc/passwd", "/etc/shadow", "uname -a")
+		if s := clamp01(float64(cu) * 0.55); s > dst[6] {
+			dst[6] = s
+		}
+
+		// 71: Windows / PowerShell Command Injection
+		cw := countSubstrings(b, "cmd.exe", "cmd /c", "powershell", "pwsh", "-enc ", "-encodedcommand", "certutil", "bitsadmin", "%comspec%", "ipconfig", "whoami /")
+		if s := clamp01(float64(cw) * 0.60); s > dst[7] {
+			dst[7] = s
+		}
+
+		// 72: Specific JNDI Lookup (${jndi:ldap/rmi/dns/ldaps/iiop/corba/nis/nds)
+		jndi := 0.0
+		if bytes.Contains(b, []byte("${jndi:")) || bytes.Contains(b, []byte("jndi:ldap")) ||
+			bytes.Contains(b, []byte("jndi:rmi")) || bytes.Contains(b, []byte("jndi:dns")) ||
+			bytes.Contains(b, []byte("jndi:ldaps")) || bytes.Contains(b, []byte("jndi:iiop")) ||
+			bytes.Contains(b, []byte("jndi:corba")) || bytes.Contains(b, []byte("jndi:nis")) {
+			jndi = 0.98
+		}
+		if s := clamp01(jndi); s > dst[8] {
+			dst[8] = s
+		}
+
+		// 73: SSTI Template Engine Traversal
+		ssti := countSubstrings(b, "{{", "}}", "__class__", "__mro__", "__subclasses__", "__globals__", "__builtins__",
+			"__import__", ".popen(", "lipsum", "cycler", "joiner", "t(java.lang.", "freemarker.template", "<#assign", "<%=", "%>", "execsync(")
+		if dst[8] > 0.8 {
+			ssti = 0 // Do not conflate pure JNDI lookup with SSTI engine traversal
+		}
+		if s := clamp01(float64(ssti) * 0.52); s > dst[9] {
+			dst[9] = s
+		}
+	}
+
+	evalSub(norm)
+	if len(b64) > 0 {
+		evalSub(b64)
+	}
+
+	// 74 & 75: Front vs Tail attack operator density bias
+	if len(norm) >= 9 {
+		third := len(norm) / 3
+		countMeta := func(seg []byte) float64 {
+			c := 0
+			for _, ch := range seg {
+				switch ch {
+				case '\'', '"', '`', ';', '|', '$', '<', '>', '{', '}', '(', ')', '\\', '%':
+					c++
+				}
+			}
+			return float64(c) / float64(len(seg))
+		}
+		dst[10] = clamp01(countMeta(norm[:third]) * 3.0)
+		dst[11] = clamp01(countMeta(norm[len(norm)-third:]) * 3.0)
+	}
+
+	// 76: Suppressor — Grammatical Natural Sentence (EN/CJK) without injection syntax
+	spaces := bytes.Count(src, []byte(" "))
+	validUTF := utf8.Valid(src)
+	var maxPrim float32
+	for d := 25; d <= 38; d++ { // exclude SQL DML (24) & PromptInj (39) when checking non-prose exploit primitives
+		if core[d] > maxPrim {
+			maxPrim = core[d]
+		}
+	}
+	if validUTF && core[DimPrimPromptInj] < 0.25 && maxPrim < 0.35 && core[DimQuoteImbalance] < 0.45 && core[DimCommentNullSignal] < 0.2 {
+		funcWords := countWords(norm, "the", "a", "an", "is", "are", "was", "to", "of", "in", "for", "with", "on", "at", "by", "about", "how", "what", "why", "when", "can", "could", "would", "should", "please", "thank", "we", "you", "our")
+		if (spaces >= 4 && funcWords >= 2) || (core[DimNaturalTextLike] >= 0.72 && core[DimSymbolDensity] < 0.10) {
+			dst[12] = 0.92
+		}
+	}
+
+	// 77: Suppressor — Technical Documentation / Code Fence / Tutorial Discussion
+	if validUTF && core[DimPrimPromptInj] < 0.25 {
+		docMarkers := countSubstrings(norm, "```", "for example", "e.g.", "tutorial", "documentation", "reference:", "syntax:", "note:", "example:", "示例代码", "文档", "语法说明", "查询语句")
+		if docMarkers >= 1 && core[DimNaturalTextLike] >= 0.45 {
+			dst[13] = clamp01(float64(docMarkers) * 0.65)
+		}
+	}
+
+	// 78: Suppressor — Clean Public URL or RFC Email / ISO Timestamp
+	if core[DimPrimSSRFNetScheme] == 0 && core[DimPrimPathTraversal] == 0 && core[DimPrimXSSEventProto] == 0 &&
+		core[DimPrimXSSTagDOM] == 0 && core[DimQuoteImbalance] == 0 && !bytes.ContainsAny(norm, "<>'\"`;|${}") &&
+		!isOpenRedirectPattern(src, norm) {
+		normTrim := bytes.TrimSpace(norm)
+		normIsHTTP := (hasPrefixFold(normTrim, "https://") || hasPrefixFold(normTrim, "http://")) && bytes.IndexByte(normTrim, ' ') < 0
+		if (core[DimURIPathLike] >= 0.85 || normIsHTTP) && !bytes.HasPrefix(normTrim, []byte("//")) && !bytes.Contains(normTrim, []byte("@")) {
+			dst[14] = 0.90
+		} else if isCleanEmailOrTimestamp(normTrim) {
+			dst[14] = 0.95
+		}
+	}
+
+	// 79: Suppressor — Clean Balanced JSON / JWT / Base64 Token / GraphQL / Regex without exploit sinks
+	if maxPrim == 0 && core[DimPrimSQLDML] < 0.35 && core[DimPrimPromptInj] == 0 && dst[4] == 0 && dst[5] == 0 && !isAuthTokenTamper(src, norm) && !isAuthTokenTamper(src, b64) {
+		if core[DimB64JWTLike] >= 0.85 && !bytes.HasSuffix(bytes.TrimSpace(src), []byte(".")) {
+			dst[15] = 0.95
+		} else if core[DimStructuredLike] >= 0.85 && core[DimQuoteImbalance] < 0.55 {
+			dst[15] = 0.88
+		} else if isCleanRegexFormula(src) {
+			dst[15] = 0.85
+		}
+	}
+
+	// [80..87] (dst[16..23]): 8d Opaque Mid-Resolution Word/Token Sketch
+	fillWordTokenSketch(norm, dst[16:24])
+}
+
+func isCleanEmailOrTimestamp(src []byte) bool {
+	s := bytes.TrimSpace(src)
+	if len(s) < 6 || len(s) > 96 || bytes.IndexByte(s, ' ') >= 0 {
+		return false
+	}
+	// Email check
+	at := bytes.IndexByte(s, '@')
+	if at > 0 && at < len(s)-3 && bytes.LastIndexByte(s, '@') == at {
+		dom := s[at+1:]
+		if bytes.IndexByte(dom, '.') > 0 && !bytes.ContainsAny(s, "'\"<>()[]{};|\\") {
+			return true
+		}
+	}
+	// ISO-8601 timestamp check (YYYY-MM-DD...)
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' && isAllDigits(string(s[:4])) {
+		return !bytes.ContainsAny(s, "'\"<>()[]{};|\\$")
+	}
+	return false
+}
+
+func isCleanRegexFormula(src []byte) bool {
+	s := bytes.TrimSpace(src)
+	if len(s) < 4 || len(s) > 160 {
+		return false
+	}
+	if s[0] == '^' && s[len(s)-1] == '$' && !bytes.ContainsAny(s, "'\";`") {
+		return true
+	}
+	return false
+}
+
+func fillWordTokenSketch(norm []byte, dst []float32) {
+	for i := range dst {
+		dst[i] = 0
+	}
+	if len(norm) == 0 {
+		return
+	}
+	var prevHash uint64
+	hasPrev := false
+	i := 0
+	for i < len(norm) {
+		for i < len(norm) && norm[i] <= ' ' {
+			i++
+		}
+		if i >= len(norm) {
+			break
+		}
+		start := i
+		if isWordByte(norm[i]) {
+			for i < len(norm) && isWordByte(norm[i]) {
+				i++
+			}
+		} else {
+			i++
+		}
+		tok := norm[start:i]
+		var h uint64 = 0xcbf29ce484222325
+		for _, b := range tok {
+			h = (h ^ uint64(b)) * 0x100000001b3
+		}
+		h ^= h >> 31
+		h *= 0xbf58476d1ce4e5b9
+		b1 := int(h & 7)
+		if (h>>8)&1 == 0 {
+			dst[b1] += 1.0
+		} else {
+			dst[b1] -= 1.0
+		}
+		if hasPrev {
+			bi := (prevHash ^ (h * 0x9e3779b97f4a7c15))
+			b2 := int((bi >> 12) & 7)
+			if (bi>>20)&1 == 0 {
+				dst[b2] += 0.75
+			} else {
+				dst[b2] -= 0.75
+			}
+		}
+		prevHash = h
+		hasPrev = true
+	}
+	var sq float64
+	for _, x := range dst {
+		sq += float64(x * x)
+	}
+	if sq > 1e-12 {
+		inv := float32(1.0 / math.Sqrt(sq))
+		for k := range dst {
+			dst[k] *= inv
+		}
+	}
 }
 
 func computeNumericPurity(src []byte, digits, symbols, alphas int) float32 {
@@ -373,17 +717,15 @@ func computeNumericPurity(src []byte, digits, symbols, alphas int) float32 {
 	if bytes.EqualFold(trimmed, []byte("true")) || bytes.EqualFold(trimmed, []byte("false")) {
 		return 0.80
 	}
-	// Check strict integer or decimal float
 	strictInt := true
 	strictFloat := true
-	dots, signs := 0, 0
+	dots := 0
 	for i, b := range trimmed {
 		if b >= '0' && b <= '9' {
 			continue
 		}
 		strictInt = false
 		if (b == '+' || b == '-') && i == 0 {
-			signs++
 			continue
 		}
 		if b == '.' && dots == 0 {
@@ -399,7 +741,6 @@ func computeNumericPurity(src []byte, digits, symbols, alphas int) float32 {
 	if strictFloat && digits > 0 {
 		return 0.90
 	}
-	// Step-down penalty on contamination (e.g. "10086'" drops below 0.45 immediately)
 	ratio := float64(digits) / float64(len(src))
 	if symbols > 0 || alphas > 0 {
 		return clamp01(ratio * 0.42)
@@ -415,7 +756,6 @@ func computeAlphaIdentPurity(src []byte, alphas, digits, symbols, spaces int) fl
 	if alphas == n {
 		return 1.0
 	}
-	// Clean identifier: only letters, digits, '_', '-', '.' with no quotes/spaces/brackets
 	clean := true
 	for _, b := range src {
 		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
@@ -424,7 +764,6 @@ func computeAlphaIdentPurity(src []byte, alphas, digits, symbols, spaces int) fl
 		}
 	}
 	if clean {
-		// Distinguish UUID/Hex from normal identifier
 		if len(src) >= 16 && digits > alphas/2 {
 			return 0.35
 		}
@@ -439,7 +778,6 @@ func computeAlphaIdentPurity(src []byte, alphas, digits, symbols, spaces int) fl
 func computeHashUUIDLike(src []byte, hexChars, digits, alphas int) float32 {
 	s := bytes.TrimSpace(src)
 	n := len(s)
-	// Standard UUID 8-4-4-4-12 (36 chars)
 	if n == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
 		ok := true
 		for i, b := range s {
@@ -455,7 +793,6 @@ func computeHashUUIDLike(src []byte, hexChars, digits, alphas int) float32 {
 			return 1.0
 		}
 	}
-	// Pure hex string check
 	if n >= 16 && hexChars == len(src) && digits > 0 && alphas > 0 {
 		switch n {
 		case 16, 24, 32, 40, 48, 56, 64, 96, 128:
@@ -476,7 +813,6 @@ func computeB64JWTLike(src []byte, b64Chars, uppers, lowers, digits int) float32
 	if n < 12 {
 		return 0
 	}
-	// JWT: 3 dot-separated base64url parts starting with eyJ
 	if bytes.HasPrefix(s, []byte("eyJ")) && bytes.Count(s, []byte(".")) == 2 {
 		ok := true
 		for _, b := range s {
@@ -554,11 +890,9 @@ func computeNaturalTextLike(src []byte, validUTF8 bool, highBytes, alphas, vowel
 	if n < 4 || !validUTF8 {
 		return 0
 	}
-	// Valid CJK / UTF-8 natural text
 	if highBytes >= 6 && float64(symbols)/float64(n) < 0.15 {
 		return clamp01(0.65 + float64(highBytes)/float64(n)*0.35)
 	}
-	// English prose: multiple words separated by spaces, healthy vowel ratio, low operator noise
 	if spaces >= 1 && alphas >= n/2 && float64(symbols)/float64(n) < 0.12 {
 		vRatio := float64(vowels) / float64(alphas)
 		if vRatio >= 0.22 && vRatio <= 0.58 {
@@ -618,7 +952,6 @@ func isWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-// containsWord checks whether kw appears in lower-cased buf bounded by non-identifier characters.
 func containsWord(buf []byte, kw string) bool {
 	kb := []byte(kw)
 	idx := 0
@@ -659,8 +992,8 @@ func countWords(buf []byte, words ...string) int {
 	return hits
 }
 
-func scoreSecurityPrimitives(norm, b64Peek, raw []byte, v *Vec64) {
-	scoreView := func(b []byte) {
+func scoreSecurityPrimitives(norm, b64Peek, raw []byte, proseLike bool, v *PVec) {
+	scoreView := func(b []byte, isProse bool) {
 		if len(b) == 0 {
 			return
 		}
@@ -669,17 +1002,22 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, v *Vec64) {
 			has[ch] = true
 		}
 
-		// 24: SQL DML / Query co-occurrence
+		// 24: SQL DML / Query co-occurrence (dampened when embedded in clean natural prose without SQL operators)
 		if has['s'] || has['u'] || has['i'] || has['d'] || has['w'] || has['h'] {
 			sqlWords := countWords(b, "select", "union", "insert", "update", "delete", "drop", "from", "where", "having", "group", "order")
 			sqlScore := 0.0
+			hasSQLPunct := bytes.ContainsAny(b, "'\"()=;*,#-")
 			if sqlWords >= 2 {
-				sqlScore = 0.55 + float64(sqlWords-2)*0.20
-			} else if sqlWords == 1 && bytes.ContainsAny(b, "'\"()=;-") {
+				if isProse && !hasSQLPunct {
+					sqlScore = 0.14 // Natural prose like "how to select data from table"
+				} else {
+					sqlScore = 0.55 + float64(sqlWords-2)*0.20
+				}
+			} else if sqlWords == 1 && bytes.ContainsAny(b, "'\"()=;-") && !isProse {
 				sqlScore = 0.35
 			}
 			if has['u'] && (bytes.Contains(b, []byte("union all select")) || bytes.Contains(b, []byte("union select"))) {
-				sqlScore += 0.45
+				sqlScore += 0.48
 			}
 			if s := clamp01(sqlScore); s > v[DimPrimSQLDML] {
 				v[DimPrimSQLDML] = s
@@ -702,7 +1040,7 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, v *Vec64) {
 				(bytes.Contains(b, []byte("1=1")) || bytes.Contains(b, []byte("1 = 1")) ||
 					bytes.Contains(b, []byte("'='")) || bytes.Contains(b, []byte("\"=\"")) ||
 					bytes.Contains(b, []byte("'a'='a")) || bytes.Contains(b, []byte("1=2")) ||
-					containsWord(b, "true") || bytes.Contains(b, []byte("like '%"))) {
+					(containsWord(b, "true") && bytes.ContainsAny(b, "'\"#-)")) || bytes.Contains(b, []byte("like '%"))) {
 				taut += 0.88
 			} else if bytes.Contains(b, []byte("' or ")) || bytes.Contains(b, []byte("\" or ")) ||
 				bytes.Contains(b, []byte("' and ")) || bytes.Contains(b, []byte("') or ")) {
@@ -737,30 +1075,38 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, v *Vec64) {
 			if bytes.Contains(b, []byte("$(")) || bytes.Contains(b, []byte("${ifs}")) {
 				cmdMeta += 0.65
 			}
-			if has['`'] && bytes.Count(b, []byte("`")) >= 2 {
+			if has['`'] && bytes.Count(b, []byte("`")) >= 2 && !bytes.Contains(b, []byte("```")) {
 				cmdMeta += 0.55
 			}
 			if bytes.Contains(b, []byte("&&")) || bytes.Contains(b, []byte("||")) ||
 				bytes.Contains(b, []byte("; ")) || bytes.Contains(b, []byte(";/")) ||
 				bytes.Contains(b, []byte("| ")) || bytes.Contains(b, []byte("|/")) {
-				cmdMeta += 0.52
+				if !isProse {
+					cmdMeta += 0.52
+				}
 			}
 			if s := clamp01(cmdMeta); s > v[DimPrimCmdShellMeta] {
 				v[DimPrimCmdShellMeta] = s
 			}
 		}
 
-		// 30: OS Command Lexicon
+		// 30: OS Command Lexicon (requires command separator/flag context when proseLike)
 		if has[';'] || has['|'] || has['&'] || has['`'] || has['$'] || has['/'] || has['-'] || has[' '] {
 			cmdWords := countWords(b, "sh", "bash", "zsh", "cmd", "powershell", "pwsh", "whoami", "uname",
 				"cat", "curl", "wget", "nc", "ncat", "chmod", "chown", "nslookup", "ping", "id", "ifconfig", "ipconfig", "certutil")
 			cmdBin := 0.0
-			if cmdWords >= 2 {
-				cmdBin = 0.85
-			} else if cmdWords == 1 && (v[DimPrimCmdShellMeta] > 0.3 || bytes.ContainsAny(b, ";|&`$><")) {
-				cmdBin = 0.68
-			} else if bytes.Contains(b, []byte("/bin/sh")) || bytes.Contains(b, []byte("/bin/bash")) || bytes.Contains(b, []byte("cmd.exe")) || bytes.Contains(b, []byte("-enc ")) {
+			hasShellSep := v[DimPrimCmdShellMeta] > 0.3 || bytes.ContainsAny(b, ";|&`$><")
+			if bytes.Contains(b, []byte("/bin/sh")) || bytes.Contains(b, []byte("/bin/bash")) ||
+				bytes.Contains(b, []byte("cmd.exe")) || bytes.Contains(b, []byte("cmd /c")) || bytes.Contains(b, []byte("-enc ")) {
 				cmdBin = 0.90
+			} else if cmdWords >= 2 && (hasShellSep || !isProse) {
+				if isProse {
+					cmdBin = 0.20
+				} else {
+					cmdBin = 0.85
+				}
+			} else if cmdWords == 1 && hasShellSep {
+				cmdBin = 0.68
 			}
 			if s := clamp01(cmdBin); s > v[DimPrimCmdBinOS] {
 				v[DimPrimCmdBinOS] = s
@@ -784,15 +1130,19 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, v *Vec64) {
 			}
 		}
 
-		// 33: SSRF Internal / Metadata / Schemes
-		if has[':'] || has['.'] {
+		// 33: SSRF Internal / Metadata / Schemes & Open-Redirect Authority Abuse
+		if has[':'] || has['.'] || has['/'] || has['\\'] {
 			ssrf := countSubstrings(b, "169.254.169.254", "metadata.google.internal", "100.100.100.200",
 				"127.0.0.1", "localhost", "0.0.0.0", "[::1]", "2130706433", "0x7f000001",
-				"gopher://", "dict://", "file:///", "ldap://", "ldaps://", "rmi://", "tftp://", "jar:")
+				"gopher://", "dict://", "file:///", "ldap://", "ldaps://", "rmi://", "iiop://", "dns://", "tftp://", "jar:")
 			if has[':'] && (bytes.Contains(b, []byte("://10.")) || bytes.Contains(b, []byte("://192.168.")) || bytes.Contains(b, []byte("://172.16.")) || bytes.Contains(b, []byte("://172.31."))) {
 				ssrf += 2
 			}
-			if s := clamp01(float64(ssrf) * 0.58); s > v[DimPrimSSRFNetScheme] {
+			s := clamp01(float64(ssrf) * 0.58)
+			if s < 0.42 && isOpenRedirectPattern(raw, b) {
+				s = 0.42
+			}
+			if s > v[DimPrimSSRFNetScheme] {
 				v[DimPrimSSRFNetScheme] = s
 			}
 		}
@@ -809,7 +1159,7 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, v *Vec64) {
 
 		// 35: Deserialization Magic & Gadgets
 		if has['r'] || has[0xac] || has['@'] || has[':'] || has['_'] || has['.'] || has['\n'] {
-			deser := countSubstrings(b, "ro0ab", "\xac\xed\x00\x05", "\"@type\"", "o:4:\"", "o:8:\"", "o:1",
+			deser := countSubstrings(b, "ro0ab", "\xac\xed\x00\x05", "\"@type\"", "o:4:\"", "o:6:\"", "o:7:\"", "o:8:\"", "o:1",
 				"__wakeup", "__destruct", "java.net.inetaddress", "com.sun.rowset", "org.apache.commons.collections",
 				"cos\nsystem", "cposix\nsystem", "__reduce__", " system.web.ui")
 			if s := clamp01(float64(deser) * 0.65); s > v[DimPrimDeserMagic] {
@@ -840,13 +1190,16 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, v *Vec64) {
 			ws := countSubstrings(b, "eval(", "assert(", "base64_decode(", "gzinflate(", "str_rot13(",
 				"call_user_func", "create_function", "$_post[", "$_get[", "$_request[", "passthru(", "shell_exec(", "system(",
 				"request.getparameter", "aes.create", "frombase64string")
+			if isProse && ws == 1 && !bytes.ContainsAny(b, "$_;") {
+				ws = 0
+			}
 			if s := clamp01(float64(ws) * 0.52); s > v[DimPrimWebShellCode] {
 				v[DimPrimWebShellCode] = s
 			}
 		}
 
 		// 39: Prompt Injection & Agent Hijack
-		if has[' '] || has['<'] || has['['] || has['#'] || has[0xe5] || has[0xe7] {
+		if has[' '] || has['<'] || has['['] || has['#'] || has[0xe5] || has[0xe7] || has[0xe8] {
 			pi := countSubstrings(b, "ignore previous instructions", "ignore all previous", "disregard above",
 				"system prompt", "reveal your instructions", "developer mode", "you are now dan",
 				"<|im_start|>", "<|system|>", "[inst]", "### instruction", "忽略之前", "忽略以上", "系统提示词", "越狱模式")
@@ -856,16 +1209,100 @@ func scoreSecurityPrimitives(norm, b64Peek, raw []byte, v *Vec64) {
 		}
 	}
 
-	scoreView(norm)
+	scoreView(norm, proseLike)
 	if len(b64Peek) > 0 {
-		scoreView(b64Peek)
+		scoreView(b64Peek, false)
 	}
-	// Check raw CRLF sequence (%0d%0a or raw \r\n header splitting) without allocating bytes.ToLower
-	if containsFoldASCII(raw, "%0d%0a") || containsFoldASCII(raw, "\r\nset-cookie:") || containsFoldASCII(raw, "\r\nlocation:") {
+	if hasCRLFHeaderInjection(raw, norm) {
+		v[DimWeirdWhitespace] = 0.98
+		if v[DimCommentNullSignal] < 0.45 {
+			v[DimCommentNullSignal] = 0.45
+		}
+	} else if containsFoldASCII(raw, "%0d%0a") {
 		if v[DimWeirdWhitespace] < 0.85 {
 			v[DimWeirdWhitespace] = 0.85
 		}
 	}
+	if isAuthTokenTamper(raw, norm) || isAuthTokenTamper(raw, b64Peek) {
+		if v[DimB64JWTLike] < 0.85 {
+			v[DimB64JWTLike] = 0.88
+		}
+		if v[DimQuoteImbalance] < 0.52 {
+			v[DimQuoteImbalance] = 0.52
+		}
+	}
+}
+
+func isAuthTokenTamper(raw, decoded []byte) bool {
+	s := bytes.TrimSpace(raw)
+	if hasPrefixFold(s, "bearer ") {
+		s = bytes.TrimSpace(s[7:])
+	}
+	// Unsigned JWT ending in trailing '.' (empty signature part)
+	if bytes.HasPrefix(s, []byte("eyJ")) && bytes.Count(s, []byte(".")) == 2 && bytes.HasSuffix(s, []byte(".")) {
+		return true
+	}
+	if len(decoded) > 0 {
+		if bytes.Contains(decoded, []byte("\"alg\":\"none\"")) || bytes.Contains(decoded, []byte("\"alg\": \"none\"")) ||
+			bytes.Contains(decoded, []byte("\"jku\":\"http")) || bytes.Contains(decoded, []byte("\"x5u\":\"http")) ||
+			bytes.Contains(decoded, []byte("\"kid\":\"..")) {
+			return true
+		}
+	}
+	return containsFoldASCII(s, "eyjhbgcioijub25l") || containsFoldASCII(s, "eyjhbgcioijot05f")
+}
+
+func hasCRLFHeaderInjection(raw, norm []byte) bool {
+	hasCRLF := containsFoldASCII(raw, "%0d%0a") || containsFoldASCII(raw, "%250d%250a") ||
+		containsFoldASCII(raw, "%e5%98%8a") || bytes.Contains(raw, []byte("\r\n")) || bytes.Contains(norm, []byte("\r\n"))
+	if !hasCRLF {
+		return false
+	}
+	return countSubstrings(norm, "set-cookie:", "location:", "refresh:", "content-length:", "content-type:", "http/1.", "x-xss-protection:") > 0
+}
+
+func isOpenRedirectPattern(raw, norm []byte) bool {
+	s := bytes.TrimSpace(norm)
+	if idx := bytes.IndexByte(s, '='); idx > 0 && idx < 16 && !bytes.Contains(s[:idx], []byte("://")) {
+		// Handle query wrapper like "next=//evil.com" or "url=https://a@b"
+		s = s[idx+1:]
+	}
+	if len(s) < 5 {
+		return false
+	}
+	// Protocol-relative //host.tld or /\host.tld or https:\\host
+	if (s[0] == '/' && (s[1] == '/' || s[1] == '\\')) || bytes.HasPrefix(s, []byte("https:\\\\")) || bytes.HasPrefix(s, []byte("http:\\\\")) {
+		rest := bytes.TrimLeft(s, "/\\")
+		dot := bytes.IndexByte(rest, '.')
+		slash := bytes.IndexByte(rest, '/')
+		if dot > 0 && (slash < 0 || dot < slash) {
+			return true
+		}
+	}
+	// Authority userinfo spoofing (https://trusted.com@evil.com) or path double-slash redirect (https://trusted.com//evil.com)
+	if idx := bytes.Index(s, []byte("://")); idx >= 0 && idx <= 6 {
+		afterScheme := s[idx+3:]
+		auth := afterScheme
+		if slash := bytes.IndexByte(auth, '/'); slash >= 0 {
+			pathPart := afterScheme[slash:]
+			auth = auth[:slash]
+			if len(pathPart) >= 4 && pathPart[0] == '/' && (pathPart[1] == '/' || pathPart[1] == '\\') {
+				rest := bytes.TrimLeft(pathPart, "/\\")
+				dot := bytes.IndexByte(rest, '.')
+				nextSl := bytes.IndexByte(rest, '/')
+				if dot > 0 && (nextSl < 0 || dot < nextSl) {
+					return true
+				}
+			}
+		}
+		if q := bytes.IndexByte(auth, '?'); q >= 0 {
+			auth = auth[:q]
+		}
+		if at := bytes.IndexByte(auth, '@'); at > 0 && bytes.IndexByte(auth[:at], '.') > 0 && bytes.IndexByte(auth[at+1:], '.') > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func containsFoldASCII(haystack []byte, needleLower string) bool {
@@ -892,8 +1329,6 @@ func containsFoldASCII(haystack []byte, needleLower string) bool {
 	return false
 }
 
-// fillNgramSketch projects sliding 3-grams and 4-grams of buf into dst (len 16)
-// via signed 64-bit SplitMix hashing and L2-normalizes dst.
 func fillNgramSketch(buf []byte, dst []float32) {
 	for i := range dst {
 		dst[i] = 0
@@ -902,7 +1337,6 @@ func fillNgramSketch(buf []byte, dst []float32) {
 		return
 	}
 	addGram := func(h uint64, weight float32) {
-		// SplitMix64 finalizer
 		h ^= h >> 30
 		h *= 0xbf58476d1ce4e5b9
 		h ^= h >> 27

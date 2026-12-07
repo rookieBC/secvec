@@ -6,53 +6,112 @@ import (
 	"sort"
 )
 
-// Sample represents a labeled training vector for supervised learning.
+// Sample represents a labeled training vector of dimension 64, 128, or 256.
+// For backward compatibility, setting Vec (64d) without VecSlice is supported.
 type Sample struct {
-	Vec   Vec64     `json:"vec"`
-	Label string    `json:"label"`
-	Meta  ClassMeta `json:"meta,omitempty"`
+	Vec            PVec      `json:"vec"`
+	VecSlice       []float32 `json:"vec_slice,omitempty"`
+	Label          string    `json:"label"`
+	Meta           ClassMeta `json:"meta,omitempty"`
+	IsHardNegative bool      `json:"is_hard_negative,omitempty"`
+	GroupKey       string    `json:"group_key,omitempty"` // Template/family ID for leak-free Train/Holdout split
 }
 
-// NewPayloadSample embeds a raw payload string and wraps it as a labeled Sample.
+// NewPayloadSample embeds a raw payload string as a 64d Sample (v1 compatible).
 func NewPayloadSample(label, payload string) Sample {
+	v := EmbedPayloadString(payload)
 	return Sample{
-		Vec:   EmbedPayloadString(payload),
-		Label: label,
-		Meta:  LookupClassMeta(label),
+		Vec:      v,
+		VecSlice: v[:],
+		Label:    label,
+		Meta:     LookupClassMeta(label),
 	}
 }
 
-// TrainConfig controls pure-Go supervised training of a secvec Model.
+// NewPayloadSample2x embeds a raw payload string into a 128d PVec2x Sample.
+func NewPayloadSample2x(label, payload string, hardNeg bool) Sample {
+	p2 := EmbedPayload2xString(payload)
+	return Sample{
+		Vec:            p2.ToPVec(),
+		VecSlice:       p2[:],
+		Label:          label,
+		Meta:           LookupClassMeta(label),
+		IsHardNegative: hardNeg,
+	}
+}
+
+// NewSampleSlice wraps a dynamic vector slice (len 64, 128, or 256) as a Sample.
+func NewSampleSlice(label string, vec []float32, hardNeg bool) Sample {
+	cp := append([]float32(nil), vec...)
+	var v64 PVec
+	copy(v64[:], cp[:minInt(len(cp), DimPVec)])
+	return Sample{
+		Vec:            v64,
+		VecSlice:       cp,
+		Label:          label,
+		Meta:           LookupClassMeta(label),
+		IsHardNegative: hardNeg,
+	}
+}
+
+func (s *Sample) adaptedVector(D int) []float32 {
+	out := make([]float32, D)
+	if len(s.VecSlice) > 0 {
+		copy(out, s.VecSlice[:minInt(len(s.VecSlice), D)])
+	} else {
+		copy(out, s.Vec[:minInt(DimPVec, D)])
+	}
+	return out
+}
+
+// TrainConfig controls pure-Go supervised training of a dynamic-dimension secvec Model.
 type TrainConfig struct {
 	Space              SpaceKind
-	HiddenDim          int     // MLP hidden units (0 = prototype-only fast mode; default 48)
-	Epochs             int     // Mini-batch SGD/AdamW epochs (default 45)
+	InputDim           int     // 64, 128, or 256 (0 = auto-detect from samples, default 64)
+	HiddenDim          int     // MLP hidden units (default 64 for 64d/128d, 96 for 256d)
+	Epochs             int     // Mini-batch AdamW epochs (default 60)
 	BatchSize          int     // Mini-batch size (default 32)
 	LearningRate       float64 // Initial AdamW learning rate (default 0.015)
-	WeightDecay        float64 // L2 weight decay (default 1e-4)
-	LabelSmoothing     float64 // Cross-entropy label smoothing (default 0.02)
+	WeightDecay        float64 // L2 weight decay (default 1.5e-4)
+	LabelSmoothing     float64 // Cross-entropy label smoothing (default 0.015)
+	FocalGamma         float64 // Hard-example Focal Loss gamma (default 1.5)
+	HardNegBoost       float64 // Extra gradient multiplier on benign false-positives / hard negatives (default 2.2)
+	MatryoshkaWeight   float64 // Prefix subspace regularization weight for 128d/256d models (default 0.30)
 	PrototypesPerClass int     // Max sub-cluster prototypes per class (default 4)
-	OODMinSim          float32 // Cosine similarity floor for OOD flag (default 0.50)
+	OODMinSim          float32 // Cosine similarity floor for OOD flag (default 0.48)
 	Seed               uint64  // Deterministic PRNG seed (default 20261207)
 }
 
 // DefaultTrainConfig returns balanced defaults for rapid pure-Go CPU training.
 func DefaultTrainConfig(space SpaceKind) TrainConfig {
+	dim := DimPVec
+	matW := 0.30
+	switch space {
+	case SpaceFlow:
+		dim = DimPVec2x
+		matW = 0.0 // HTTP protocol features live in [88..127]
+	case SpaceWire:
+		dim = DimPVec4x
+		matW = 0.0 // Transport/TLS/Session features live in [128..255]
+	}
 	return TrainConfig{
 		Space:              space,
-		HiddenDim:          48,
-		Epochs:             50,
+		InputDim:           dim,
+		HiddenDim:          64,
+		Epochs:             60,
 		BatchSize:          32,
-		LearningRate:       0.016,
-		WeightDecay:        1e-4,
-		LabelSmoothing:     0.02,
+		LearningRate:       0.015,
+		WeightDecay:        1.5e-4,
+		LabelSmoothing:     0.015,
+		FocalGamma:         1.5,
+		HardNegBoost:       2.2,
+		MatryoshkaWeight:   matW,
 		PrototypesPerClass: 4,
-		OODMinSim:          0.48,
+		OODMinSim:          0.46,
 		Seed:               20261207,
 	}
 }
 
-// splitMix64 is a tiny deterministic PRNG so training is 100% reproducible.
 type splitMix64 struct {
 	state uint64
 }
@@ -85,7 +144,8 @@ func (r *splitMix64) shuffle(idx []int) {
 	}
 }
 
-// Train fits a hybrid Multi-Prototype + 2-Layer MLP Model on samples in pure Go CPU.
+// Train fits a dynamic-dimension (64/128/256) hybrid Multi-Prototype + Matryoshka 2-Layer MLP
+// Model with Hard-Negative Focal Loss and temperature calibration in pure Go CPU.
 func Train(samples []Sample, cfg TrainConfig) (*Model, error) {
 	if len(samples) == 0 {
 		return nil, errors.New("secvec: cannot train on empty sample slice")
@@ -93,8 +153,24 @@ func Train(samples []Sample, cfg TrainConfig) (*Model, error) {
 	if cfg.Space == 0 {
 		cfg.Space = SpacePayload
 	}
+	if cfg.InputDim == 0 {
+		maxLen := DimPVec
+		for i := range samples {
+			if len(samples[i].VecSlice) > maxLen {
+				maxLen = len(samples[i].VecSlice)
+			}
+		}
+		if ValidInputDim(maxLen) {
+			cfg.InputDim = maxLen
+		} else {
+			cfg.InputDim = DimPVec
+		}
+	}
+	if !ValidInputDim(cfg.InputDim) {
+		return nil, errors.New("secvec: TrainConfig.InputDim must be 64, 128, or 256")
+	}
 	if cfg.Epochs <= 0 {
-		cfg.Epochs = 45
+		cfg.Epochs = 60
 	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 32
@@ -102,24 +178,32 @@ func Train(samples []Sample, cfg TrainConfig) (*Model, error) {
 	if cfg.LearningRate <= 0 {
 		cfg.LearningRate = 0.015
 	}
+	if cfg.FocalGamma < 0 {
+		cfg.FocalGamma = 0
+	}
+	if cfg.HardNegBoost <= 0 {
+		cfg.HardNegBoost = 2.0
+	}
 	if cfg.PrototypesPerClass <= 0 {
 		cfg.PrototypesPerClass = 4
 	}
 	if cfg.OODMinSim <= 0 {
-		cfg.OODMinSim = 0.48
+		cfg.OODMinSim = 0.46
 	}
 	if cfg.Seed == 0 {
 		cfg.Seed = 20261207
 	}
+	D := cfg.InputDim
 
-	// 1. Group samples by deterministic sorted class label
-	byLabel := make(map[string][]Vec64)
+	// 1. Group adapted vectors by class
+	byLabel := make(map[string][][]float32)
 	metaMap := make(map[string]ClassMeta)
-	for _, s := range samples {
+	for i := range samples {
+		s := &samples[i]
 		if s.Label == "" {
 			continue
 		}
-		byLabel[s.Label] = append(byLabel[s.Label], s.Vec)
+		byLabel[s.Label] = append(byLabel[s.Label], s.adaptedVector(D))
 		if _, exists := metaMap[s.Label]; !exists {
 			if s.Meta.Name != "" {
 				metaMap[s.Label] = s.Meta
@@ -139,14 +223,16 @@ func Train(samples []Sample, cfg TrainConfig) (*Model, error) {
 	sort.Strings(labels)
 	numC := len(labels)
 	labelToID := make(map[string]int, numC)
+	isAttackClass := make([]bool, numC)
 	for i, l := range labels {
 		labelToID[l] = i
+		isAttackClass[i] = metaMap[l].IsAttack
 	}
 
-	// 2. Compute Fisher discriminative dimension weights across classes
-	fw := computeFisherWeights(labels, byLabel)
+	// 2. Tier-local Fisher discriminative weights (normalized per 64d block!)
+	fw := computeTierLocalFisherWeights(labels, byLabel, D, cfg.Space)
 
-	// 3. Extract multi-prototypes per class via Spherical K-Means++
+	// 3. Multi-prototype Spherical K-Means++ per class
 	classes := make([]ClassEntry, numC)
 	for ci, l := range labels {
 		vecs := byLabel[l]
@@ -157,7 +243,7 @@ func Train(samples []Sample, cfg TrainConfig) (*Model, error) {
 				k = 1
 			}
 		}
-		protos := buildClassPrototypes(vecs, k, cfg.Seed+uint64(ci*97))
+		protos := buildClassPrototypesSlice(vecs, D, k, cfg.Seed+uint64(ci*97))
 		classes[ci] = ClassEntry{
 			Meta:       metaMap[l],
 			Prototypes: protos,
@@ -166,117 +252,162 @@ func Train(samples []Sample, cfg TrainConfig) (*Model, error) {
 	}
 
 	m := &Model{
-		Version:        "1.0",
+		Version:        "2.0",
 		Space:          cfg.Space,
+		InputDim:       D,
 		Classes:        classes,
 		FeatureWeights: fw,
 		OODMinSim:      cfg.OODMinSim,
 		ProtoTemp:      0.11,
+		MLPTemp:        1.0,
 	}
 
-	// 4. Train 2-layer MLP head via mini-batch AdamW + Cosine LR schedule
+	// 4. Train Matryoshka + Hard-Negative Focal MLP & calibrate temperature
 	if cfg.HiddenDim > 0 {
-		m.MLP = trainMLPHead(samples, labelToID, numC, cfg)
+		mlp, optTemp := trainMatryoshkaFocalMLP(samples, labelToID, isAttackClass, numC, cfg)
+		m.MLP = mlp
+		m.MLPTemp = optTemp
 	}
 	return m, nil
 }
 
-func computeFisherWeights(labels []string, byLabel map[string][]Vec64) Vec64 {
-	var globalMean [Dim]float64
+func computeTierLocalFisherWeights(labels []string, byLabel map[string][][]float32, D int, space SpaceKind) []float32 {
+	globalMean := make([]float64, D)
 	totalN := 0
+	unitCache := make(map[string][][]float32, len(labels))
+
 	for _, l := range labels {
-		for _, v := range byLabel[l] {
-			u := v.Unit()
-			for d := 0; d < Dim; d++ {
+		raws := byLabel[l]
+		units := make([][]float32, len(raws))
+		for i, rv := range raws {
+			u := make([]float32, D)
+			TierUnitInto(u, rv)
+			units[i] = u
+			for d := 0; d < D; d++ {
 				globalMean[d] += float64(u[d])
 			}
 			totalN++
 		}
+		unitCache[l] = units
 	}
 	if totalN == 0 {
-		var ones Vec64
-		for d := range ones {
-			ones[d] = 1
+		fw := make([]float32, D)
+		for i := range fw {
+			fw[i] = 1
 		}
-		return ones
+		return fw
 	}
-	for d := 0; d < Dim; d++ {
+	for d := 0; d < D; d++ {
 		globalMean[d] /= float64(totalN)
 	}
 
-	var between, within [Dim]float64
+	between := make([]float64, D)
+	within := make([]float64, D)
 	for _, l := range labels {
-		vecs := byLabel[l]
-		if len(vecs) == 0 {
+		units := unitCache[l]
+		if len(units) == 0 {
 			continue
 		}
-		var cMean [Dim]float64
-		units := make([]Vec64, len(vecs))
-		for i, v := range vecs {
-			units[i] = v.Unit()
-			for d := 0; d < Dim; d++ {
-				cMean[d] += float64(units[i][d])
+		cMean := make([]float64, D)
+		for _, u := range units {
+			for d := 0; d < D; d++ {
+				cMean[d] += float64(u[d])
 			}
 		}
-		invC := 1.0 / float64(len(vecs))
-		for d := 0; d < Dim; d++ {
+		invC := 1.0 / float64(len(units))
+		for d := 0; d < D; d++ {
 			cMean[d] *= invC
 			diff := cMean[d] - globalMean[d]
-			between[d] += float64(len(vecs)) * diff * diff
+			between[d] += float64(len(units)) * diff * diff
 		}
 		for _, u := range units {
-			for d := 0; d < Dim; d++ {
+			for d := 0; d < D; d++ {
 				diff := float64(u[d]) - cMean[d]
 				within[d] += diff * diff
 			}
 		}
 	}
 
-	var rawW [Dim]float64
-	var sumW float64
-	for d := 0; d < Dim; d++ {
-		ratio := (between[d] + 1e-3) / (within[d] + 0.05*float64(totalN))
-		w := 0.55 + math.Sqrt(ratio)
-		if w > 2.5 {
-			w = 2.5
+	fw := make([]float32, D)
+	// Normalize Fisher weights independently within each 64d tier block to preserve tier balance!
+	for base := 0; base+64 <= D; base += 64 {
+		var rawW [64]float64
+		var sumW float64
+		for off := 0; off < 64; off++ {
+			d := base + off
+			ratio := (between[d] + 1e-3) / (within[d] + 0.05*float64(totalN))
+			w := 0.55 + math.Sqrt(ratio)
+			if w > 2.6 {
+				w = 2.6
+			}
+			rawW[off] = w
+			sumW += w
 		}
-		rawW[d] = w
-		sumW += w
+		meanW := sumW / 64.0
+		for off := 0; off < 64; off++ {
+			fw[base+off] = float32(rawW[off] / meanW)
+		}
 	}
-	meanW := sumW / float64(Dim)
-	var fw Vec64
-	for d := 0; d < Dim; d++ {
-		fw[d] = float32(rawW[d] / meanW)
+	// Apply domain subspace focus for Flow (HTTP [88..117]) and Wire (Transport [128..191])
+	switch space {
+	case SpaceFlow:
+		for d := 0; d < D; d++ {
+			switch {
+			case d >= 88 && d <= 117:
+				fw[d] *= 1.85
+			case (d >= 24 && d <= 39) || (d >= 64 && d <= 79):
+				fw[d] *= 1.05
+			case d >= 118 && d <= 119:
+				fw[d] *= 0.45
+			default:
+				fw[d] *= 0.15
+			}
+		}
+	case SpaceWire:
+		for d := 0; d < D; d++ {
+			switch {
+			case d >= 128 && d <= 175:
+				fw[d] *= 1.75
+			case d >= 176 && d <= 191:
+				fw[d] *= 0.85
+			case allDimSpecs[d].Kind == InterpOpaque:
+				fw[d] *= 0.20
+			default:
+				fw[d] *= 0.75
+			}
+		}
 	}
 	return fw
 }
 
-func buildClassPrototypes(rawVecs []Vec64, k int, seed uint64) []Prototype {
+func buildClassPrototypesSlice(rawVecs [][]float32, D, k int, seed uint64) []Prototype {
 	n := len(rawVecs)
-	units := make([]Vec64, n)
+	units := make([][]float32, n)
 	for i := range rawVecs {
-		units[i] = rawVecs[i].Unit()
+		u := make([]float32, D)
+		TierUnitInto(u, rawVecs[i])
+		units[i] = u
 	}
 	if k <= 1 || n <= 2 {
-		return []Prototype{makeSinglePrototype(rawVecs, units)}
+		return []Prototype{makeSinglePrototypeSlice(rawVecs, units, D)}
 	}
 	if k > n {
 		k = n
 	}
 
 	rng := splitMix64{state: seed}
-	centers := make([]Vec64, k)
-	centers[0] = units[int(rng.next()%uint64(n))]
+	centers := make([][]float32, k)
+	centers[0] = append([]float32(nil), units[int(rng.next()%uint64(n))]...)
 
-	// Spherical K-Means++ initialization
 	minDist := make([]float64, n)
 	for i := range minDist {
-		minDist[i] = 2.0
+		minDist[i] = 4.0
 	}
+	numBlocks := float64(D / 64)
 	for c := 1; c < k; c++ {
 		var sumD float64
 		for i := 0; i < n; i++ {
-			d := 1.0 - float64(Dot(units[i], centers[c-1]))
+			d := numBlocks - float64(DotSlice(units[i], centers[c-1]))
 			if d < 0 {
 				d = 0
 			}
@@ -286,7 +417,7 @@ func buildClassPrototypes(rawVecs []Vec64, k int, seed uint64) []Prototype {
 			sumD += minDist[i]
 		}
 		if sumD <= 1e-9 {
-			centers[c] = units[c%n]
+			centers[c] = append([]float32(nil), units[c%n]...)
 			continue
 		}
 		target := rng.float64() * sumD
@@ -299,7 +430,7 @@ func buildClassPrototypes(rawVecs []Vec64, k int, seed uint64) []Prototype {
 				break
 			}
 		}
-		centers[c] = units[chosen]
+		centers[c] = append([]float32(nil), units[chosen]...)
 	}
 
 	assign := make([]int, n)
@@ -307,9 +438,9 @@ func buildClassPrototypes(rawVecs []Vec64, k int, seed uint64) []Prototype {
 		changed := false
 		for i := 0; i < n; i++ {
 			bestC := 0
-			bestSim := float32(-2.0)
+			bestSim := float32(-1e9)
 			for c := 0; c < k; c++ {
-				sim := Dot(units[i], centers[c])
+				sim := DotSlice(units[i], centers[c])
 				if sim > bestSim {
 					bestSim = sim
 					bestC = c
@@ -324,25 +455,26 @@ func buildClassPrototypes(rawVecs []Vec64, k int, seed uint64) []Prototype {
 			break
 		}
 		for c := 0; c < k; c++ {
-			var sum Vec64
+			sum := make([]float32, D)
 			cnt := 0
 			for i := 0; i < n; i++ {
 				if assign[i] == c {
-					for d := 0; d < Dim; d++ {
+					for d := 0; d < D; d++ {
 						sum[d] += units[i][d]
 					}
 					cnt++
 				}
 			}
 			if cnt > 0 {
-				centers[c] = normalizeDirect(sum)
+				normalizeByBlock64InPlace(sum)
+				centers[c] = sum
 			}
 		}
 	}
 
 	protos := make([]Prototype, 0, k)
 	for c := 0; c < k; c++ {
-		var subRaw, subUnit []Vec64
+		var subRaw, subUnit [][]float32
 		for i := 0; i < n; i++ {
 			if assign[i] == c {
 				subRaw = append(subRaw, rawVecs[i])
@@ -352,31 +484,37 @@ func buildClassPrototypes(rawVecs []Vec64, k int, seed uint64) []Prototype {
 		if len(subRaw) == 0 {
 			continue
 		}
-		protos = append(protos, makeSinglePrototype(subRaw, subUnit))
+		protos = append(protos, makeSinglePrototypeSlice(subRaw, subUnit, D))
 	}
 	if len(protos) == 0 {
-		return []Prototype{makeSinglePrototype(rawVecs, units)}
+		return []Prototype{makeSinglePrototypeSlice(rawVecs, units, D)}
 	}
 	return protos
 }
 
-func makeSinglePrototype(rawVecs, unitVecs []Vec64) Prototype {
+func makeSinglePrototypeSlice(rawVecs, unitVecs [][]float32, D int) Prototype {
 	n := len(rawVecs)
-	var sumU, sumR Vec64
+	sumU := make([]float32, D)
+	sumR := make([]float32, D)
 	for i := 0; i < n; i++ {
-		for d := 0; d < Dim; d++ {
+		for d := 0; d < D; d++ {
 			sumU[d] += unitVecs[i][d]
 			sumR[d] += rawVecs[i][d]
 		}
 	}
-	center := normalizeDirect(sumU)
+	normalizeByBlock64InPlace(sumU)
 	invN := float32(1.0 / float64(n))
-	for d := 0; d < Dim; d++ {
+	for d := 0; d < D; d++ {
 		sumR[d] *= invN
+	}
+
+	ones := make([]float32, D)
+	for i := range ones {
+		ones[i] = 1.0
 	}
 	dists := make([]float32, n)
 	for i := 0; i < n; i++ {
-		d := 1.0 - Dot(unitVecs[i], center)
+		d := 1.0 - WeightedActiveCosine(unitVecs[i], sumU, ones)
 		if d < 0 {
 			d = 0
 		}
@@ -389,43 +527,54 @@ func makeSinglePrototype(rawVecs, unitVecs []Vec64) Prototype {
 		rad = 0.05
 	}
 	return Prototype{
-		UnitCenter: center,
+		UnitCenter: sumU,
 		RawMean:    sumR,
 		RadiusP95:  rad,
 		Count:      n,
 	}
 }
 
-func normalizeDirect(v Vec64) Vec64 {
-	var sq float64
-	for d := 0; d < Dim; d++ {
-		sq += float64(v[d]) * float64(v[d])
+func normalizeByBlock64InPlace(v []float32) {
+	for base := 0; base+64 <= len(v); base += 64 {
+		var sq float64
+		for off := 0; off < 64; off++ {
+			x := float64(v[base+off])
+			sq += x * x
+		}
+		if sq > 1e-12 {
+			inv := float32(1.0 / math.Sqrt(sq))
+			for off := 0; off < 64; off++ {
+				v[base+off] *= inv
+			}
+		}
 	}
-	if sq <= 1e-12 {
-		return v
-	}
-	inv := float32(1.0 / math.Sqrt(sq))
-	for d := 0; d < Dim; d++ {
-		v[d] *= inv
-	}
-	return v
 }
 
-func trainMLPHead(samples []Sample, labelToID map[string]int, numC int, cfg TrainConfig) *mlpWeights {
+func trainMatryoshkaFocalMLP(samples []Sample, labelToID map[string]int, isAttackClass []bool, numC int, cfg TrainConfig) (*mlpWeights, float32) {
+	D := cfg.InputDim
 	H := cfg.HiddenDim
 	rng := splitMix64{state: cfg.Seed ^ 0x55aa55aa}
 
-	// Precompute training features & inverse-sqrt class weights for imbalance resilience
-	inputs := make([]Vec64, 0, len(samples))
+	inputs := make([][]float32, 0, len(samples))
 	targets := make([]int, 0, len(samples))
+	hardNegFlags := make([]bool, 0, len(samples))
 	classCounts := make([]int, numC)
-	for _, s := range samples {
+
+	for i := range samples {
+		s := &samples[i]
 		cid, ok := labelToID[s.Label]
 		if !ok {
 			continue
 		}
-		inputs = append(inputs, prepareMLPInput(s.Vec, s.Vec.Unit()))
+		rv := s.adaptedVector(D)
+		uv := make([]float32, D)
+		TierUnitInto(uv, rv)
+		xv := make([]float32, D)
+		prepareMLPInputInto(xv, rv, uv, cfg.Space)
+
+		inputs = append(inputs, xv)
 		targets = append(targets, cid)
+		hardNegFlags = append(hardNegFlags, s.IsHardNegative)
 		classCounts[cid]++
 	}
 	N := len(inputs)
@@ -447,12 +596,12 @@ func trainMLPHead(samples []Sample, labelToID map[string]int, numC int, cfg Trai
 		}
 	}
 
-	w1 := make([]float64, H*Dim)
+	w1 := make([]float64, H*D)
 	b1 := make([]float64, H)
 	w2 := make([]float64, numC*H)
 	b2 := make([]float64, numC)
 
-	scale1 := math.Sqrt(2.0 / float64(Dim))
+	scale1 := math.Sqrt(2.0 / float64(D))
 	for i := range w1 {
 		w1[i] = rng.normFloat64() * scale1
 	}
@@ -461,7 +610,6 @@ func trainMLPHead(samples []Sample, labelToID map[string]int, numC int, cfg Trai
 		w2[i] = rng.normFloat64() * scale2
 	}
 
-	// AdamW moments
 	mW1, vW1 := make([]float64, len(w1)), make([]float64, len(w1))
 	mB1, vB1 := make([]float64, len(b1)), make([]float64, len(b1))
 	mW2, vW2 := make([]float64, len(w2)), make([]float64, len(w2))
@@ -482,15 +630,109 @@ func trainMLPHead(samples []Sample, labelToID map[string]int, numC int, cfg Trai
 	smooth := cfg.LabelSmoothing
 	offSmooth := smooth / float64(numC)
 	onSmooth := (1.0 - smooth) + offSmooth
+	gamma := cfg.FocalGamma
 
 	hidden := make([]float64, H)
 	logits := make([]float64, numC)
 	probs := make([]float64, numC)
 	dLogits := make([]float64, numC)
 
+	// accumSampleGrad runs forward + Focal/Hard-Negative weighted backward over prefix [0..activeD)
+	accumSampleGrad := func(x []float32, y int, isHardNeg bool, activeD int, lossScale float64) {
+		for h := 0; h < H; h++ {
+			s := b1[h]
+			row := w1[h*D : h*D+activeD]
+			for d := 0; d < activeD; d++ {
+				s += row[d] * float64(x[d])
+			}
+			if s > 0 {
+				hidden[h] = s
+			} else {
+				hidden[h] = 0
+			}
+		}
+		maxL := -1e30
+		for c := 0; c < numC; c++ {
+			s := b2[c]
+			row := w2[c*H : (c+1)*H]
+			for h := 0; h < H; h++ {
+				s += row[h] * hidden[h]
+			}
+			logits[c] = s
+			if s > maxL {
+				maxL = s
+			}
+		}
+		var sumExp float64
+		for c := 0; c < numC; c++ {
+			e := math.Exp(logits[c] - maxL)
+			probs[c] = e
+			sumExp += e
+		}
+		var atkProb float64
+		for c := 0; c < numC; c++ {
+			probs[c] /= sumExp
+			if isAttackClass[c] {
+				atkProb += probs[c]
+			}
+		}
+
+		// Focal modulator + Hard-Negative Benign False-Positive booster
+		py := probs[y]
+		focal := 1.0
+		if gamma > 0 {
+			focal = math.Pow(math.Max(1.0-py, 0.02), gamma) * 1.6
+		}
+		hnMult := 1.0
+		if !isAttackClass[y] {
+			if isHardNeg {
+				hnMult += 0.65
+			}
+			if atkProb > 0.12 {
+				hnMult += cfg.HardNegBoost * atkProb
+			}
+		}
+		sampleWeight := classW[y] * focal * hnMult * lossScale
+
+		for c := 0; c < numC; c++ {
+			targetP := offSmooth
+			if c == y {
+				targetP = onSmooth
+			}
+			dLogits[c] = (probs[c] - targetP) * sampleWeight
+		}
+
+		for c := 0; c < numC; c++ {
+			dl := dLogits[c]
+			gB2[c] += dl
+			rowG := gW2[c*H : (c+1)*H]
+			for h := 0; h < H; h++ {
+				rowG[h] += dl * hidden[h]
+			}
+		}
+		for h := 0; h < H; h++ {
+			if hidden[h] <= 0 {
+				continue
+			}
+			var dh float64
+			for c := 0; c < numC; c++ {
+				dh += dLogits[c] * w2[c*H+h]
+			}
+			gB1[h] += dh
+			rowG := gW1[h*D : h*D+activeD]
+			for d := 0; d < activeD; d++ {
+				rowG[d] += dh * float64(x[d])
+			}
+		}
+	}
+
+	matW := cfg.MatryoshkaWeight
+	if D == DimPVec {
+		matW = 0
+	}
+
 	for ep := 0; ep < cfg.Epochs; ep++ {
 		rng.shuffle(order)
-		// Cosine learning rate decay
 		cosFactor := 0.5 * (1.0 + math.Cos(math.Pi*float64(ep)/float64(cfg.Epochs)))
 		lr := cfg.LearningRate * (0.05 + 0.95*cosFactor)
 
@@ -509,70 +751,25 @@ func trainMLPHead(samples []Sample, labelToID map[string]int, numC int, cfg Trai
 				idx := order[bi]
 				x := inputs[idx]
 				y := targets[idx]
-				cw := classW[y]
+				hn := hardNegFlags[idx]
 
-				// Forward
-				for h := 0; h < H; h++ {
-					s := b1[h]
-					row := w1[h*Dim : (h+1)*Dim]
-					for d := 0; d < Dim; d++ {
-						s += row[d] * float64(x[d])
+				if matW > 0 {
+					accumSampleGrad(x, y, hn, D, 1.0-matW*0.5)
+					// Matryoshka Subspace Regularization: keep 64d / 128d prefixes sharp!
+					subD := DimPVec
+					if D == DimPVec4x && (bi&1 == 1) {
+						subD = DimPVec2x
 					}
-					if s > 0 {
-						hidden[h] = s
-					} else {
-						hidden[h] = 0
+					// Only run prefix regularization if prefix [0..subD) is non-zero
+					var prefEnergy float32
+					for d := 0; d < subD; d++ {
+						prefEnergy += x[d] * x[d]
 					}
-				}
-				maxL := -1e30
-				for c := 0; c < numC; c++ {
-					s := b2[c]
-					row := w2[c*H : (c+1)*H]
-					for h := 0; h < H; h++ {
-						s += row[h] * hidden[h]
+					if prefEnergy > 1e-6 {
+						accumSampleGrad(x, y, hn, subD, matW)
 					}
-					logits[c] = s
-					if s > maxL {
-						maxL = s
-					}
-				}
-				var sumExp float64
-				for c := 0; c < numC; c++ {
-					e := math.Exp(logits[c] - maxL)
-					probs[c] = e
-					sumExp += e
-				}
-				for c := 0; c < numC; c++ {
-					p := probs[c] / sumExp
-					targetP := offSmooth
-					if c == y {
-						targetP = onSmooth
-					}
-					dLogits[c] = (p - targetP) * cw
-				}
-
-				// Backward W2, B2 & accumulate dHidden
-				for c := 0; c < numC; c++ {
-					dl := dLogits[c]
-					gB2[c] += dl
-					rowG := gW2[c*H : (c+1)*H]
-					for h := 0; h < H; h++ {
-						rowG[h] += dl * hidden[h]
-					}
-				}
-				for h := 0; h < H; h++ {
-					if hidden[h] <= 0 {
-						continue
-					}
-					var dh float64
-					for c := 0; c < numC; c++ {
-						dh += dLogits[c] * w2[c*H+h]
-					}
-					gB1[h] += dh
-					rowG := gW1[h*Dim : (h+1)*Dim]
-					for d := 0; d < Dim; d++ {
-						rowG[d] += dh * float64(x[d])
-					}
+				} else {
+					accumSampleGrad(x, y, hn, D, 1.0)
 				}
 			}
 
@@ -589,6 +786,7 @@ func trainMLPHead(samples []Sample, labelToID map[string]int, numC int, cfg Trai
 	}
 
 	out := &mlpWeights{
+		InputDim:   D,
 		HiddenDim:  H,
 		OutClasses: numC,
 		W1:         make([]float32, len(w1)),
@@ -608,7 +806,73 @@ func trainMLPHead(samples []Sample, labelToID map[string]int, numC int, cfg Trai
 	for i, v := range b2 {
 		out.B2[i] = float32(v)
 	}
-	return out
+
+	optTemp := calibrateTemperature(out, inputs, targets)
+	return out, optTemp
+}
+
+// calibrateTemperature performs a fast 1D grid search over T in [0.65, 1.60] to minimize NLL.
+func calibrateTemperature(mlp *mlpWeights, inputs [][]float32, targets []int) float32 {
+	D, H, C := mlp.InputDim, mlp.HiddenDim, mlp.OutClasses
+	step := 1
+	if len(inputs) > 512 {
+		step = len(inputs) / 512
+	}
+	rawLogits := make([][]float64, 0, 512)
+	ys := make([]int, 0, 512)
+	hidden := make([]float32, H)
+
+	for i := 0; i < len(inputs); i += step {
+		x := inputs[i]
+		clear(hidden)
+		for h := 0; h < H; h++ {
+			s := mlp.B1[h]
+			row := mlp.W1[h*D : (h+1)*D]
+			for d := 0; d < D; d++ {
+				s += row[d] * x[d]
+			}
+			if s > 0 {
+				hidden[h] = s
+			}
+		}
+		lg := make([]float64, C)
+		for c := 0; c < C; c++ {
+			s := mlp.B2[c]
+			row := mlp.W2[c*H : (c+1)*H]
+			for h := 0; h < H; h++ {
+				s += row[h] * hidden[h]
+			}
+			lg[c] = float64(s)
+		}
+		rawLogits = append(rawLogits, lg)
+		ys = append(ys, targets[i])
+	}
+
+	bestT := 1.0
+	bestNLL := 1e30
+	for _, candT := range []float64{0.65, 0.80, 0.90, 1.00, 1.15, 1.30, 1.50} {
+		invT := 1.0 / candT
+		var nll float64
+		for i, lg := range rawLogits {
+			maxL := -1e30
+			for _, v := range lg {
+				if v*invT > maxL {
+					maxL = v * invT
+				}
+			}
+			var sumExp float64
+			for _, v := range lg {
+				sumExp += math.Exp(v*invT - maxL)
+			}
+			logProb := (lg[ys[i]]*invT - maxL) - math.Log(sumExp)
+			nll -= logProb
+		}
+		if nll < bestNLL {
+			bestNLL = nll
+			bestT = candT
+		}
+	}
+	return float32(bestT)
 }
 
 func adamWUpdate(p, g, m, v []float64, invB, lr, wd, beta1, beta2, bc1, bc2, eps float64) {

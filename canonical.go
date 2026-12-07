@@ -299,17 +299,22 @@ func tryUnrollLookupChar(s []byte) (byte, int) {
 }
 
 func canonicalize(src []byte, cv *canonicalView) {
-	var pass1 [maxScanWindow]byte
-	n1, ch1 := decodePass(src, pass1[:], cv, 0)
+	var bufA [maxScanWindow]byte
+	var bufB [maxScanWindow]byte
+	n1, ch1 := decodePass(src, bufA[:], cv, 0)
 	if !ch1 {
-		copy(cv.normBuf[:n1], pass1[:n1])
+		copy(cv.normBuf[:n1], bufA[:n1])
 		cv.normLen = n1
 	} else {
 		cv.nestedLayers = 1
-		n2, ch2 := decodePass(pass1[:n1], cv.normBuf[:], cv, 1)
-		cv.normLen = n2
-		if ch2 {
+		n2, ch2 := decodePass(bufA[:n1], bufB[:], cv, 1)
+		if !ch2 {
+			copy(cv.normBuf[:n2], bufB[:n2])
+			cv.normLen = n2
+		} else {
 			cv.nestedLayers = 2
+			n3, _ := decodePass(bufB[:n2], cv.normBuf[:], cv, 2)
+			cv.normLen = n3
 		}
 	}
 
