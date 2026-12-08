@@ -220,8 +220,8 @@
 
 | 盲测指标 / 复杂负样本体裁 | 样本数 | `v0.2.3` 基线 (`9904bcc`) | **本次重训后 (`61-class`)** | 净变化 |
 | --- | :---: | :---: | :---: | :---: |
-| **野生攻击威胁总检出率 (`IsAttack=true` Recall)** | 1,709 | `91.16%` (`1,558 / 1,709`) | **`92.57%` (`1,582 / 1,709`)** | **`+1.41%`（多检出 `+24` 条，漏报减少 `15.9%`）** |
-| **野生攻击精确家族命中率 (Exact Family Acc)** | 1,709 | `77.36%` (`1,322 / 1,709`) | **`78.23%` (`1,337 / 1,709`)** | **`+0.87%`（`+15` 条精确归因）** |
+| **野生攻击威胁总检出率 (`IsAttack=true` Recall)** | 1,709 | `91.16%` (`1,558 / 1,709`) | **`92.69%` (`1,584 / 1,709`)** | **`+1.53%`（多检出 `+26` 条，漏报减少 `17.2%`）** |
+| **野生攻击精确家族命中率 (Exact Family Acc)** | 1,709 | `77.36%` (`1,322 / 1,709`) | **`78.41%` (`1,340 / 1,709`)** | **`+1.05%`（`+18` 条精确归因）** |
 | **野生复杂正常样本总误报率 (`Wild Benign FPR`)** | 1,845 | `0.49%` (`9 / 1,845` FP) | **`0.38%` (`7 / 1,845` FP)** | **`-0.11%`（误报再降 `22.2%`）** |
 | **三大高难体裁综合误报率 (`Hard-Triad FPR`)** | 1,323 | `0.68%` (`9 / 1,323` FP) | **`0.53%` (`7 / 1,323` FP)** | **`-0.15%`（历史最优）** |
 | ├─ `structured`（OpenAPI / JSON / GraphQL / JWT） | 372 | `0.00%` (`0 / 372`) | **`0.00%` (`0 / 372`)** | 保持 **0 误报** |
@@ -241,7 +241,7 @@
 | **`AtkOpenRedirect`** | 80 | `85.00%` (68/80) | **`91.25%` (73/80)** | `26.25%` | **`35.00%`** | **`+6.25%` 检出 / `+8.75%` 精确率**（拦截 `/\/domain/` 等伪正则绕过） |
 | **`AtkSQLi`** | 194 | `84.54%` (164/194) | **`87.11%` (169/194)** | `81.44%` | **`85.57%`** | **`+2.57%` 检出 / `+4.13%` 精确率**（补齐 PostgreSQL/MSSQL 系统查询原语） |
 | **`AtkCMDi`** | 123 | `76.42%` (94/123) | **`78.05%` (96/123)** | `46.34%` | **`50.41%`** | **`+1.63%` 检出 / `+4.07%` 精确率**（补齐首尾换行 `\nid` 短探针） |
-| **`AtkXSS`** | 442 | `94.80%` (419/442) | **`95.25%` (421/442)** | `90.27%` | **`92.53%`** | **`+0.45%` 检出 / `+2.26%` 精确率** |
+| **`AtkXSS`** | 442 | `94.80%` (419/442) | **`95.70%` (423/442)** | `90.27%` | **`93.21%`** | **`+0.90%` 检出 / `+2.94%` 精确率** |
 | **`AtkJNDI`** | 9 | `100.00%` (9/9) | **`100.00%` (9/9)** | `100.00%` | **`100.00%`** | 保持 **100% 满分** |
 | **`AtkPathTraversal`** | 481 | `99.38%` (478/481) | **`99.38%` (478/481)** | `90.85%` | **`85.24%`** | 保持 **99.38% 检出**（检出无 `%` 变形 `..2f..2fetc2fpasswd` 与 `/.rhosts`） |
 | **`AtkSSTI`** | 156 | `97.44%` (152/156) | **`97.44%` (152/156)** | `56.41%` | **`57.69%`** | 保持 **97.44% 检出**，精确率 `+1.28%`（修复 `{{hex_decode(...)}}`） |
@@ -273,7 +273,7 @@
 | **1. 正则表达式与安全防御规则集** | **40 条** | 15 条通用校验/环视/命名捕获正则 + 5 条 JS/Envoy `/.../gim` 与 YAML `pattern:` + **20 条内含密集 SQLi/XSS/CMDi/LFI/JNDI/SSTI/XXE/Deser/SSRF 关键字的 OWASP CRS 正则、ModSecurity `SecRule`、Suricata 规则与 YARA 规则** | `IsAttack == false` 且 `CWE == ""` 且 `Tier == T0_Benign` 且精确命中 `BenignRegexRule` | **`40 / 40 (100.00%)`，0 误报，0 CWE 污染** |
 | **2. 无威胁配置/日志/运维文本块集** | **30 条** | 12 条 INI/Systemd/Sysctl/Nginx/HAProxy/Robots/Spring/Prometheus/YAML/Redis/EditorConfig 配置块（含 `127.0.0.1`、`select_timeout`、`union-east-2`）+ 10 条 ISO-8601/`logfmt`/Logrus/Syslog/Nginx & Envoy 访问日志 + 8 条 `kubectl`/`docker ps`/`top`/`netstat`/`df` CLI 状态表与节点健康块 | `IsAttack == false` 且 `CWE == ""` 且 `Tier == T0_Benign` 且精确命中 `BenignConfigLog` | **`30 / 30 (100.00%)`，0 误报，0 CWE 污染** |
 | **3. HTTP 管理接口（Form + JSON）端到端提交** | **2 组完整报文** | `POST /api/v1/waf/custom-rules`（URL 编码表单）与 `POST /api/v1/waf/custom-rules-json`（`application/json` 含 `\\n` 转义配置、Suricata 规则与含 `127.0.0.1:5432` 的 `docker ps` 快照） | `AnalyzeHTTP` 返回 `len(ParamHits) == 0` | **`0 ParamHits (100% 干净放行)`** |
-| **4. 正则/配置/日志外壳对抗夹带集（Anti-Smuggling）** | **26 条** | `^1' UNION ALL SELECT...--$`、`/<script>alert(document.cookie)</script>/i`、`^<svg/onload=...>$`、`/../../../etc/passwd`、`; cat /etc/passwd \| [a-z0-9]+`、`username[$ne]=admin&password[$regex]=^.*$`、`^${${lower:j}ndi:...}$`、INI 配置夹带 `UNION SELECT`、日志字段夹带 `${jndi:...}` 与 `<svg onload=...>` 等 | `IsAttack == true` 且 `CWE != ""`（严禁被新抑制器洗白） | **`26 / 26 (100.00% 检出，0 绕过)`** |
+| **4. 正则/配置/日志外壳对抗夹带集（Anti-Smuggling）** | **32 条** | `^1' UNION ALL SELECT...--$`、`/<script>alert(document.cookie)</script>/i`、`^<svg onload=alert(1+1)>$`、`/<img src=x onerror=confirm(1+1)>/i`、Suricata/SecRule/YARA 提前闭合后拼接 Shell/XSS、`/../../../etc/passwd`、`; cat /etc/passwd \| [a-z0-9]+`、`username[$ne]=admin&password[$regex]=^.*$`、`^${${lower:j}ndi:...}$`、INI 配置夹带 `UNION SELECT`、日志字段夹带 `${jndi:...}` 与 `<svg onload=...>` 等 | `IsAttack == true` 且 `CWE != ""`（严禁被新抑制器洗白） | **`32 / 32 (100.00% 检出，0 绕过)`** |
 
 ---
 

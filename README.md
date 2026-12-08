@@ -106,9 +106,9 @@ go get github.com/yaklang/secvec
   - `source_code`（`430` 条多语言 Go/TS/Python/Java/C99/SQL-DDL/YAML 源码文件）：`1 / 430` 误报（**`0.23%` FPR**）；
   - `tech_article`（`351` 篇含 ```` ``` ```` 漏洞复现代码块的中英文安全研究博客与 HTML 长文）：`1 / 351` 误报（**`0.28%` FPR**）；
   - `minified_js`（`542` 条真实生产 `.min.js` / Webpack / Vite / UMD / CodeMirror 打包产物，移除不安全盲放免检后）：`5 / 542` 误报（**`0.92%` FPR**）。
-- **正则/防御规则、无威胁配置/日志文本块与抗夹带专项盲测（`N=96`）**：`40` 条业务校验正则与含高危关键字的 OWASP CRS/Suricata/SecRule/YARA 规则 **`40 / 40 (100.00%)` 精准归入无 CWE `BenignRegexRule`**；`30` 条 INI/YAML/Nginx/Redis/HAProxy 配置、结构化应用/访问日志与 CLI 状态表 **`30 / 30 (100.00%)` 精准归入无 CWE `BenignConfigLog`**；`26` 条伪装成 `^...$`、`/pattern/i` 或配置/日志夹带真实攻击载荷的对抗样本 **`26 / 26 (100.00%)` 全数检出（0 绕过）**。
+- **正则/防御规则、无威胁配置/日志文本块与抗夹带专项盲测（`N=102`）**：`40` 条业务校验正则与含高危关键字的 OWASP CRS/Suricata/SecRule/YARA 规则 **`40 / 40 (100.00%)` 精准归入无 CWE `BenignRegexRule`**；`30` 条 INI/YAML/Nginx/Redis/HAProxy 配置、结构化应用/访问日志与 CLI 状态表 **`30 / 30 (100.00%)` 精准归入无 CWE `BenignConfigLog`**；`32` 条伪装成 `^...$`、`/pattern/i`、Suricata/SecRule/YARA 外壳闭合拼接或配置/日志夹带真实攻击载荷的对抗样本 **`32 / 32 (100.00%)` 全数检出（0 绕过）**。
 - **长文夹带攻击检出率与偏移定位率（`5KB ~ 48KB` 中后段非围栏注入，`N=200`）**：**`96.00%` 威胁召回率（`192 / 200`）**、**`97.00%` 字节区间精准定位率（`194 / 200`）**，通过 `AnalyzeDocument` 输出异常段落起止字节偏移 `[ByteStart, ByteEnd)` 与主导算子链名称。
-- **未见野生攻击总体威胁召回率**：提升至 **`92.57%`（`1,582 / 1,709`）**，精确家族命中 **`78.23%`（`1,337 / 1,709`）**，其中 `AtkJNDI` **`100.00%`**、`AtkCRLF` **`100.00%`**、`AtkPathTraversal` **`99.38%`**、`AtkSSTI` **`97.44%`**、`AtkSSRF` **`95.95%`**、`AtkXSS` **`95.25%`**、`AtkOpenRedirect` **`91.25%`**、`AtkCodeWebShell` **`87.50%`**、`AtkNoSQLiLDAPi` **`87.50%`**、`AtkSQLi` **`87.11%`**、`AtkXXE` **`82.00%`**、`AtkCMDi` **`78.05%`**、`AtkDeserialization` **`68.42%`**（较基线 `15.79%` 提升 `+52.63%`）、`AtkPromptInjection` **`44.83%`**。
+- **未见野生攻击总体威胁召回率**：提升至 **`92.69%`（`1,584 / 1,709`）**，精确家族命中 **`78.41%`（`1,340 / 1,709`）**，其中 `AtkJNDI` **`100.00%`**、`AtkCRLF` **`100.00%`**、`AtkPathTraversal` **`99.38%`**、`AtkSSTI` **`97.44%`**、`AtkSSRF` **`95.95%`**、`AtkXSS` **`95.70%`**、`AtkOpenRedirect` **`91.25%`**、`AtkCodeWebShell` **`87.50%`**、`AtkNoSQLiLDAPi` **`87.50%`**、`AtkSQLi` **`87.11%`**、`AtkXXE` **`82.00%`**、`AtkCMDi` **`78.05%`**、`AtkDeserialization` **`68.42%`**（较基线 `15.79%` 提升 `+52.63%`）、`AtkPromptInjection` **`44.83%`**。
 
 ---
 

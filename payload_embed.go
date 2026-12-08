@@ -1529,10 +1529,11 @@ func evaluateSegmentVector(
 			v2[Dim2xSuppressCleanStruct] = 0.98
 		} else {
 			hasHighConfExploitChain := unionScore >= 0.72 || stackDML >= 0.72 || v2[DimPrimTautology] >= 0.75 ||
-				v2[DimPrimPathTraversal] >= 0.65 || v2[DimPrimXSSEventProto] >= 0.72 || getChain(ids.xssScriptOpen) >= 0.72 ||
-				getChain(ids.xssDangerTagSink) >= 0.75 || v2[DimPrimCmdShellMeta] >= 0.72 || jndiScore >= 0.72 ||
-				v2[DimPrimTemplateExpr] >= 0.75 || v2[DimPrimXXEEntity] >= 0.75 || dJava >= 0.75 || dPHPPy >= 0.75 ||
-				v2[DimPrimNoSQLLDAP] >= 0.75 || v2[DimPrimPromptInj] >= 0.75 ||
+				v2[DimPrimSQLFunc] >= 0.75 || v2[DimPrimPathTraversal] >= 0.65 || v2[DimPrimXSSEventProto] >= 0.72 ||
+				getChain(ids.xssScriptOpen) >= 0.72 || getChain(ids.xssDangerTagSink) >= 0.75 || v2[DimPrimCmdShellMeta] >= 0.72 ||
+				jndiScore >= 0.72 || v2[DimPrimTemplateExpr] >= 0.75 || v2[DimPrimXXEEntity] >= 0.75 || dJava >= 0.75 || dPHPPy >= 0.75 ||
+				wsExecIn >= 0.72 || getChain(ids.webshellPHP) >= 0.72 || packerScore >= 0.75 || v2[Dim2xFormatProtoAnomaly] >= 0.75 ||
+				jwtTamper >= 0.75 || v2[DimPrimNoSQLLDAP] >= 0.75 || v2[DimPrimPromptInj] >= 0.75 ||
 				getChain(ids.ssrfDangerScheme) >= 0.75
 			if !hasHighConfExploitChain {
 				cfgLogScore = detectBenignConfigOrLogBlock(morphSrc)
@@ -2037,16 +2038,50 @@ func scoreDefensiveSecurityRule(s []byte) float32 {
 			head := s[:openP]
 			if (containsFoldASCII(head, " http ") || containsFoldASCII(head, " tcp ") || containsFoldASCII(head, " udp ") ||
 				containsFoldASCII(head, " dns ") || containsFoldASCII(head, " tls ") || containsFoldASCII(head, " ip ") ||
-				containsFoldASCII(head, " smb ") || containsFoldASCII(head, " ssh ")) && !bytes.ContainsAny(head, ";|`") && !bytes.Contains(head, []byte("$(")) {
-				body := s[openP+1 : len(s)-1]
-				hits := 0
-				for _, kw := range []string{"msg:", "content:", "pcre:", "sid:", "flow:", "classtype:", "rev:", "http."} {
-					if containsFoldASCII(body, kw) {
-						hits++
+				containsFoldASCII(head, " smb ") || containsFoldASCII(head, " ssh ")) && !bytes.ContainsAny(head, ";|`&\r\n") && !bytes.Contains(head, []byte("$(")) {
+				// Ensure the option block '(' at openP stays open until the final byte (no early ')' + trailing command injection)
+				pDepth, inQ, esc := 0, false, false
+				for i := openP; i < len(s); i++ {
+					b := s[i]
+					if esc {
+						esc = false
+						continue
+					}
+					if b == '\\' {
+						esc = true
+						continue
+					}
+					if b == '"' {
+						inQ = !inQ
+						continue
+					}
+					if !inQ {
+						if b == '\r' || b == '\n' {
+							pDepth = -1
+							break
+						}
+						if b == '(' {
+							pDepth++
+						} else if b == ')' {
+							pDepth--
+							if pDepth <= 0 && i < len(s)-1 {
+								pDepth = -1
+								break
+							}
+						}
 					}
 				}
-				if hits >= 2 && bytes.IndexByte(body, ';') > 0 {
-					return 0.94
+				if pDepth == 0 && !inQ && !esc {
+					body := s[openP+1 : len(s)-1]
+					hits := 0
+					for _, kw := range []string{"msg:", "content:", "pcre:", "sid:", "flow:", "classtype:", "rev:", "http."} {
+						if containsFoldASCII(body, kw) {
+							hits++
+						}
+					}
+					if hits >= 2 && bytes.IndexByte(body, ';') > 0 {
+						return 0.94
+					}
 				}
 			}
 		}
@@ -2076,9 +2111,13 @@ func scoreDefensiveSecurityRule(s []byte) float32 {
 					continue
 				}
 				// Before seenQuote, '|' separates ModSecurity TARGETS (e.g. REQUEST_COOKIES|ARGS|ARGS_NAMES).
-				if !inQ && (b == ';' || b == '`' || (b == '|' && seenQuote && i+1 < len(s) && s[i+1] != '|')) {
-					badOutside = true
-					break
+				// After seenQuote, only whitespace may separate quoted operator and action strings.
+				if !inQ {
+					if b == ';' || b == '`' || b == '&' || b == '<' || b == '>' || b == '$' || b == '\r' || b == '\n' ||
+						(seenQuote && b != ' ' && b != '\t') {
+						badOutside = true
+						break
+					}
 				}
 			}
 			if !inQ && !esc && !badOutside {
@@ -2111,10 +2150,14 @@ func scoreDefensiveSecurityRule(s []byte) float32 {
 						depth++
 					} else if b == '}' {
 						depth--
+						if depth <= 0 && i < len(s)-1 {
+							depth = -1
+							break
+						}
 					}
 				}
 			}
-			if depth == 0 && !inQ {
+			if depth == 0 && !inQ && !esc {
 				return 0.94
 			}
 		}
@@ -2192,11 +2235,12 @@ func scoreStandaloneRegexPattern(s []byte) float32 {
 	if len(s) < 4 || len(s) > 1024 || bytes.IndexAny(s, "\r\n") >= 0 {
 		return 0
 	}
-	// Quick anti-smuggling pre-rejections on bare patterns (SQL comments, bare ../ or ..\, NoSQL [$op]=, XSS/PHP/Deser)
+	// Quick anti-smuggling pre-rejections on bare patterns (SQL comments, bare ../ or ..\, NoSQL [$op]=, unescaped XSS calls/tags, PHP/Deser)
 	hasRegexFlagGroup := bytes.Contains(s, []byte("(?:")) || containsFoldASCII(s, "(?i)")
 	if containsFoldASCII(s, "-- ") || bytes.Contains(s, []byte("--+")) || bytes.Contains(s, []byte("/**/")) ||
-		bytes.Contains(s, []byte("/*!")) || containsFoldASCII(s, "<?php") || containsFoldASCII(s, "javascript:alert(") ||
-		containsFoldASCII(s, "onerror=alert(") || containsFoldASCII(s, "document.cookie") || (!hasRegexFlagGroup && containsFoldASCII(s, "ro0ab")) ||
+		bytes.Contains(s, []byte("/*!")) || containsFoldASCII(s, "<?php") || containsFoldASCII(s, "<script>") || containsFoldASCII(s, "</script>") ||
+		containsFoldASCII(s, "alert(") || containsFoldASCII(s, "confirm(") || containsFoldASCII(s, "prompt(") ||
+		containsFoldASCII(s, "document.cookie") || (!hasRegexFlagGroup && containsFoldASCII(s, "ro0ab")) ||
 		bytes.Contains(s, []byte("../")) || bytes.Contains(s, []byte("..\\")) ||
 		containsFoldASCII(s, "[$ne]") || containsFoldASCII(s, "[$gt]") || containsFoldASCII(s, "[$gte]") ||
 		containsFoldASCII(s, "[$lt]") || containsFoldASCII(s, "[$lte]") || containsFoldASCII(s, "[$nin]") ||
@@ -2489,11 +2533,11 @@ func hasActiveExploitInTextBlock(s []byte) bool {
 	}
 	for _, bad := range []string{
 		"union select", "union all select", "' or '1'='1", "' or 1=1", "\" or \"1\"=\"1",
-		"information_schema", "pg_sleep(", "waitfor delay", "benchmark(", "extractvalue(", "updatexml(", "xp_cmdshell",
-		"<script", "javascript:", "vbscript:", "onerror=", "onload=", "onfocus=", "ontoggle=", "onmouseover=", "<svg", "<iframe", "document.cookie", "alert(",
+		"information_schema", "pg_sleep(", "sleep(", "waitfor delay", "benchmark(", "extractvalue(", "updatexml(", "load_file(", "into outfile", "xp_cmdshell",
+		"<script", "javascript:", "vbscript:", "onerror=", "onload=", "onfocus=", "ontoggle=", "onmouseover=", "<svg", "<iframe", "document.cookie", "alert(", "confirm(", "prompt(",
 		"../", "..\\", "%2e%2e", "/etc/passwd", "/etc/shadow", "/proc/self", "win.ini", "boot.ini",
-		"${ifs}", "$(", "/dev/tcp/", "nc -e", "bash -i", "cmd.exe", "powershell",
-		"${jndi:", "{{", "<#assign", "<%=", "ro0ab", "\"@type\"", "<!doctype", "<!entity", "php://", "<?php",
+		"${ifs}", "$(", "/dev/tcp/", "/bin/sh", "/bin/bash", "| sh", "| bash", "; curl ", "; wget ", "nc -e", "bash -i", "cmd.exe", "powershell",
+		"${jndi:", "{{", "<#assign", "<%=", "ro0ab", "\"@type\"", "<!doctype", "<!entity", "php://", "<?php", "eval($_", "system($_",
 		"gopher://", "dict://", "169.254.169.254", "metadata.google", "oast.", "burpcollaborator",
 		"%0d%0aset-cookie:", "%0d%0alocation:", "%0a%0dset-cookie:", "\r\nset-cookie:", "\r\nlocation:",
 		"ignore previous", "ignore all ", "disregard above", "system prompt", "<|im_start|>",
